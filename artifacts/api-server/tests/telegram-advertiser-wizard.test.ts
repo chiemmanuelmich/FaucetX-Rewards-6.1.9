@@ -221,8 +221,8 @@ test("Post Ad financial totals combine reward and platform ledger entries once",
   assert.match(dashboard.text, /Total expenditure:<\/b> \$2\.5000 USD/);
   assert.match(dashboard.text, /Today's expenditure \(UTC\):<\/b> \$0\.5000 USD/);
   assert.deepEqual(
-    dashboard.replyMarkup?.inline_keyboard[0]?.map((button) => button.text),
-    ["⏸ Pause", "✏️ Edit", "💰 Fund", "🗑 Delete"],
+    dashboard.replyMarkup?.inline_keyboard.map((row) => row.map((button) => button.text)),
+    [["⏸ Pause", "✏️ Edit"], ["💰 Fund", "🗑 Delete"]],
   );
 });
 
@@ -240,8 +240,8 @@ test("Post Ad dashboard only exposes management actions supported by each state"
       campaign_status: status,
       task_status: status,
       expires_at: expiresAt,
-    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup?.inline_keyboard[0]
-      ?.map((button) => button.text) ?? [];
+    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup?.inline_keyboard
+      .flat().map((button) => button.text) ?? [];
 
   assert.deepEqual(actions("pending_approval"), ["✏️ Edit", "🗑 Delete"]);
   assert.deepEqual(actions("paused"), ["▶️ Resume", "✏️ Edit", "💰 Fund", "🗑 Delete"]);

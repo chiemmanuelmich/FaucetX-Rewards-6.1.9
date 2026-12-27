@@ -242,10 +242,14 @@ export function telegramPostAdCampaignDashboard(
     }
     actions.push({ text: "🗑 Delete", callback_data: managementCallbacks.delete });
   }
+  const actionRows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let index = 0; index < actions.length; index += 2) {
+    actionRows.push(actions.slice(index, index + 2));
+  }
   return {
     text,
-    ...(actions.length
-      ? { replyMarkup: { inline_keyboard: [actions] } }
+    ...(actionRows.length
+      ? { replyMarkup: { inline_keyboard: actionRows } }
       : {}),
   };
 }
