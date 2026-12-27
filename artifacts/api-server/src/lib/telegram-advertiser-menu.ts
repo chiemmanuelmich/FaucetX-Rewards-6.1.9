@@ -58,6 +58,15 @@ export function telegramMyAdsMenu(): TelegramAdvertiserMenu {
   );
 }
 
+export function telegramMyPostAdsEmpty(): TelegramAdvertiserMenu {
+  return menu(
+    "<b>📄 My Post Ads</b>\n\n" +
+      "<i>Your Post Ad campaigns will appear here after you submit them.</i>\n\n" +
+      "You currently have no Post Ad campaigns.",
+    MY_ADS_KEYBOARD,
+  );
+}
+
 export function telegramMyAdsComingSoon(category: string): TelegramAdvertiserMenu {
   return menu(
     `<b>🚧 My ${category} Ads — Coming Soon</b>\n\n` +

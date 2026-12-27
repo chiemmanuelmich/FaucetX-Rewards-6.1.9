@@ -13,6 +13,10 @@ import { telegramAdvertiserMenu } from "./telegram-advertiser-menu.js";
 import { telegramBotAdminState } from "./telegram-bot-admin-mode.js";
 import { logger } from "./logger.js";
 import {
+  parseTelegramPostAdWizardCallback,
+  telegramPostAdResumeDraftCallback,
+} from "./telegram-advertiser-validation.js";
+import {
   cleanupTelegramWizardMessages,
   trackTelegramWizardPrompt,
 } from "./telegram-wizard-messages.js";
@@ -79,11 +83,10 @@ const NAVIGATION = new Set([
   "🖼️ New Banner Ad",
   "📁 My Ads",
   "📊 My Ads",
+  "📄 My Post Ads",
   "🔙 Back to Ads",
   "📄 New Post Ad",
 ]);
-const WIZARD_CALLBACK =
-  /^paw:([0-9a-f]{8}-[0-9a-f-]{27}):([0-9]{1,10}):(submit|edit|back|cancel)$/i;
 const STEP_PROMPTS: Record<WizardStep, string> = {
   title: "<b>✏️ Post Ad title</b>\n\n<i>Enter a clear campaign title (3–100 characters).</i>",
   description: "<b>📝 Post description</b>\n\n<i>Briefly explain the sponsored post (10–2,000 characters).</i>",
@@ -949,17 +952,12 @@ export async function handleTelegramPostAdWizardCallback(
   if (!data.startsWith("paw:")) return false;
   const chat = callback.message?.chat;
   if (!chat || chat.type !== "private" || chat.id !== callback.from.id) return true;
-  const match = WIZARD_CALLBACK.exec(data);
-  if (!match) {
+  const parsed = parseTelegramPostAdWizardCallback(data);
+  if (!parsed) {
     await sendTelegramMessage(chat.id, "This Post Ad button is invalid or expired.");
     return true;
   }
-  const [, wizardId, versionText, action] = match;
-  const version = Number(versionText);
-  if (!Number.isSafeInteger(version)) {
-    await sendTelegramMessage(chat.id, "This Post Ad button is invalid or expired.");
-    return true;
-  }
+  const { wizardId, version, action } = parsed;
   const linked = await linkedAdvertiser(callback.from.id, true);
   if (!linked) {
     await sendTelegramMessage(chat.id, "Link an active FaucetX advertiser account before continuing.");
@@ -977,7 +975,7 @@ export async function handleTelegramPostAdWizardCallback(
     await sendTelegramMessage(chat.id, "This Post Ad draft is unavailable. Start a new one from Ads.");
     return true;
   }
-  const wizard = row as Wizard;
+  let wizard = row as Wizard;
   const currentAdminState = await telegramBotAdminState(callback.from.id);
   if (
     (Boolean(wizard.admin_test_mode) &&
@@ -986,6 +984,42 @@ export async function handleTelegramPostAdWizardCallback(
     (currentAdminState.testModeEnabled && !wizard.admin_test_mode)
   ) {
     await sendTelegramMessage(chat.id, "Bot Admin Mode or Test Mode changed. This Post Ad draft cannot continue.");
+    return true;
+  }
+  if (action === "resume") {
+    if (
+      !["collecting", "saved_draft"].includes(wizard.status) ||
+      wizard.version !== version ||
+      new Date(row.expires_at as string).getTime() <= Date.now()
+    ) {
+      await sendTelegramMessage(chat.id, "This Post Ad draft has expired or changed. Open My Post Ads to get the latest draft.");
+      return true;
+    }
+    if (wizard.status === "saved_draft") {
+      const { data: resumed, error: resumeError } = await linked.admin.rpc(
+        "resume_telegram_advertiser_wizard",
+        {
+          p_profile_id: linked.profileId,
+          p_telegram_user_id: callback.from.id,
+          p_wizard_id: wizard.id,
+          p_expected_version: version,
+        },
+      );
+      if (resumeError || !isRecord(resumed) || resumed.success !== true ||
+          typeof resumed.step !== "string" || !isRecord(resumed.draft) ||
+          !Number.isSafeInteger(resumed.version)) {
+        await sendTelegramMessage(chat.id, "Unable to resume this Post Ad draft. Finish or save any active campaign setup, then try again.");
+        return true;
+      }
+      wizard = {
+        ...wizard,
+        status: "collecting",
+        step: resumed.step as WizardStep,
+        draft: resumed.draft,
+        version: Number(resumed.version),
+      };
+    }
+    await showWizard(chat.id, wizard);
     return true;
   }
   if (action !== "submit" && (

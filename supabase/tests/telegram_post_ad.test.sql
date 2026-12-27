@@ -1,6 +1,6 @@
 BEGIN;
 
-SELECT plan(27);
+SELECT plan(35);
 
 SET LOCAL request.jwt.claim.role = 'service_role';
 
@@ -9,18 +9,22 @@ INSERT INTO auth.users (id) VALUES
   ('00000000-0000-0000-0000-000000009502'),
   ('00000000-0000-0000-0000-000000009503'),
   ('00000000-0000-0000-0000-000000009504'),
-  ('00000000-0000-0000-0000-000000009505');
+  ('00000000-0000-0000-0000-000000009505'),
+  ('00000000-0000-0000-0000-000000009506');
 INSERT INTO public.profiles (id, telegram_id, first_name, wallet_balance)
 VALUES
   ('00000000-0000-0000-0000-000000009501', 99501, 'Advertiser', 0),
   ('00000000-0000-0000-0000-000000009502', 99502, 'Viewer One', 0),
   ('00000000-0000-0000-0000-000000009503', 99503, 'Viewer Two', 0),
   ('00000000-0000-0000-0000-000000009504', 99504, 'Viewer Banned', 0),
-  ('00000000-0000-0000-0000-000000009505', 99505, 'Reviewer', 0);
+  ('00000000-0000-0000-0000-000000009505', 99505, 'Reviewer', 0),
+  ('00000000-0000-0000-0000-000000009506', 99506, 'Second Advertiser', 0);
 UPDATE public.profiles SET is_banned = true
 WHERE id = '00000000-0000-0000-0000-000000009504';
 INSERT INTO public.advertisers (user_id, wallet_balance, status)
-VALUES ('00000000-0000-0000-0000-000000009501', 10, 'active');
+VALUES
+  ('00000000-0000-0000-0000-000000009501', 10, 'active'),
+  ('00000000-0000-0000-0000-000000009506', 10, 'active');
 INSERT INTO public.admin_users (user_id, role)
 VALUES ('00000000-0000-0000-0000-000000009505', 'super_admin');
 
@@ -461,6 +465,194 @@ SELECT is(
    WHERE user_id = '00000000-0000-0000-0000-000000009501'),
   10 - 0.1 - 0.1 - 0.1 - 0.1 - 0.1::numeric,
   'duplicate submission does not deduct advertiser funds twice'
+);
+
+DO $$
+DECLARE
+  v_result jsonb;
+  v_dashboard jsonb;
+  v_control_task_id uuid;
+  v_draft_id uuid;
+BEGIN
+  PERFORM set_config(
+    'request.jwt.claim.sub', '00000000-0000-0000-0000-000000009506', true
+  );
+  v_result := public.create_post_ad_campaign(
+    'Second advertiser campaign', 'Campaign used to verify advertiser isolation',
+    'https://example.com/second-advertiser', NULL, 0.005, 0.10, 7, NULL
+  );
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Second advertiser test campaign creation failed: %', v_result;
+  END IF;
+  INSERT INTO telegram_post_ad_test_state VALUES ('second_advertiser_campaign', v_result);
+
+  PERFORM set_config(
+    'request.jwt.claim.sub', '00000000-0000-0000-0000-000000009501', true
+  );
+  v_result := public.create_post_ad_campaign(
+    'Advertiser dashboard controls', 'Campaign used to test advertiser pause and resume',
+    'https://example.com/advertiser-dashboard-controls', NULL, 0.005, 0.10, 7, NULL
+  );
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Advertiser dashboard control campaign creation failed: %', v_result;
+  END IF;
+  INSERT INTO telegram_post_ad_test_state VALUES ('advertiser_dashboard_controls', v_result);
+  v_control_task_id := (v_result->>'task_id')::uuid;
+
+  PERFORM set_config(
+    'request.jwt.claim.sub', '00000000-0000-0000-0000-000000009505', true
+  );
+  v_result := public.manage_post_ad_campaign(v_control_task_id, 'approve', NULL);
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Dashboard control campaign approval failed: %', v_result;
+  END IF;
+
+  PERFORM set_config(
+    'request.jwt.claim.sub', '00000000-0000-0000-0000-000000009501', true
+  );
+  v_dashboard := public.get_telegram_post_ad_advertiser_dashboard(
+    '00000000-0000-0000-0000-000000009501', 99501
+  );
+  INSERT INTO telegram_post_ad_test_state VALUES ('advertiser_dashboard', v_dashboard);
+
+  INSERT INTO public.telegram_advertiser_wizards(
+    profile_id, telegram_user_id, campaign_type, step, draft, status
+  ) VALUES (
+    '00000000-0000-0000-0000-000000009501', 99501, 'post_ad', 'review',
+    '{"title":"Saved Post Ad"}'::jsonb, 'saved_draft'
+  ) RETURNING id INTO v_draft_id;
+  v_result := public.resume_telegram_advertiser_wizard(
+    '00000000-0000-0000-0000-000000009501', 99501, v_draft_id, 0
+  );
+  INSERT INTO telegram_post_ad_test_state VALUES ('post_ad_draft_resume', v_result);
+END;
+$$;
+
+SELECT ok(
+  EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(
+      (SELECT value FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard')
+    ) campaign
+    WHERE campaign->>'task_id' =
+      (SELECT value->>'task_id' FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls')
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(
+      (SELECT value FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard')
+    ) campaign
+    WHERE campaign->>'task_id' =
+      (SELECT value->>'task_id' FROM telegram_post_ad_test_state WHERE key = 'second_advertiser_campaign')
+  ),
+  'dashboard retrieval includes owned Post Ads and excludes another advertiser'
+);
+SELECT ok(
+  (SELECT
+    (campaign->>'completed_views')::integer = (
+      SELECT count(*) FROM private.post_ad_financial_ledger l
+      WHERE l.campaign_id = (
+        SELECT (value->>'campaign_id')::uuid
+        FROM telegram_post_ad_test_state WHERE key = 'campaign_a'
+      )
+        AND l.entry_type = 'view_reward'
+    )
+    AND (campaign->>'view_reward_spend_usd')::numeric = (
+      SELECT COALESCE(sum(amount_usd), 0) FROM private.post_ad_financial_ledger l
+      WHERE l.campaign_id = (
+        SELECT (value->>'campaign_id')::uuid
+        FROM telegram_post_ad_test_state WHERE key = 'campaign_a'
+      )
+        AND l.entry_type = 'view_reward'
+    )
+    AND (campaign->>'platform_charge_spend_usd')::numeric = (
+      SELECT COALESCE(sum(amount_usd), 0) FROM private.post_ad_financial_ledger l
+      WHERE l.campaign_id = (
+        SELECT (value->>'campaign_id')::uuid
+        FROM telegram_post_ad_test_state WHERE key = 'campaign_a'
+      )
+        AND l.entry_type = 'platform_charge'
+    )
+    AND (campaign->>'today_verified_views')::integer = (
+      SELECT count(*) FROM private.post_ad_financial_ledger l
+      WHERE l.campaign_id = (
+        SELECT (value->>'campaign_id')::uuid
+        FROM telegram_post_ad_test_state WHERE key = 'campaign_a'
+      )
+        AND l.entry_type = 'view_reward'
+        AND l.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    )
+   FROM jsonb_array_elements(
+     (SELECT value FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard')
+   ) campaign
+   WHERE campaign->>'task_id' =
+     (SELECT value->>'task_id' FROM telegram_post_ad_test_state WHERE key = 'campaign_a')),
+  'dashboard spend and verified-view statistics match settled ledger entries'
+);
+SELECT throws_ok(
+  $$SELECT public.get_telegram_post_ad_advertiser_dashboard(
+      '00000000-0000-0000-0000-000000009501', 99502
+    )$$,
+  'P0001',
+  'Authenticated advertiser Telegram identity required',
+  'dashboard rejects a Telegram ID that does not match the authenticated profile'
+);
+SELECT ok(
+  (SELECT value->>'success' = 'true'
+      AND value->>'campaign_type' = 'post_ad'
+   FROM telegram_post_ad_test_state WHERE key = 'post_ad_draft_resume')
+  AND EXISTS (
+    SELECT 1 FROM public.telegram_advertiser_wizards
+    WHERE profile_id = '00000000-0000-0000-0000-000000009501'
+      AND telegram_user_id = 99501
+      AND campaign_type = 'post_ad'
+      AND status = 'collecting'
+      AND version = 1
+      AND draft->>'title' = 'Saved Post Ad'
+  ),
+  'an owned, unexpired Post Ad draft can be resumed through the existing wizard RPC'
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_campaign(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'pause', 'post-ad-pause-key-01'
+  )->>'success',
+  'true',
+  'advertiser can pause an active owned Post Ad'
+);
+SELECT ok(
+  public.manage_telegram_post_ad_advertiser_campaign(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'pause', 'post-ad-pause-key-01'
+  )->>'duplicate' = 'true'
+  AND (SELECT count(*) = 1 FROM private.post_ad_advertiser_campaign_audit
+       WHERE request_key = 'post-ad-pause-key-01'),
+  'repeating the pause callback is idempotent and creates one audit row'
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_campaign(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'resume', 'post-ad-resume-key-01'
+  )->>'status',
+  'active',
+  'advertiser can resume a funded, unexpired owned Post Ad'
+);
+SELECT throws_ok(
+  $$SELECT public.manage_telegram_post_ad_advertiser_campaign(
+      '00000000-0000-0000-0000-000000009506', 99506,
+      (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+        WHERE key = 'advertiser_dashboard_controls'),
+      'pause', 'post-ad-other-owner-key-01'
+    )$$,
+  'P0001',
+  'Post Ad campaign not found for this advertiser',
+  'campaign pause rejects a task belonging to another advertiser'
 );
 
 SELECT * FROM finish();
