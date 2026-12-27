@@ -41,6 +41,8 @@ DECLARE
   v_completion_count integer;
   v_refund numeric;
   v_balance_before numeric;
+  v_campaign_count_before_failure bigint;
+  v_failure_observed boolean;
 BEGIN
   PERFORM set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000000811', true);
 
@@ -59,7 +61,8 @@ BEGIN
   END IF;
   v_result := public.create_post_ad_campaign('Test post', 'Campaign description', 'https://example.com/post', NULL, 0.0269, 0.2, 7, NULL);
   IF v_result->>'error_code' <> 'insufficient_advertising_balance'
-     OR (v_result->>'shortfall_usd')::numeric <> 0.15 THEN
+     OR (v_result->>'shortfall_usd')::numeric <> 0.15
+     OR (v_result->>'available_advertising_balance_usd')::numeric <> 0.05 THEN
     RAISE EXCEPTION 'Insufficient advertising balance was not rejected with the shortfall';
   END IF;
   IF (SELECT count(*) FROM public.campaigns WHERE advertiser_id = (
@@ -70,6 +73,63 @@ BEGIN
 
   UPDATE public.advertisers SET wallet_balance = 1
   WHERE user_id = '00000000-0000-0000-0000-000000000811';
+
+  EXECUTE $ddl$
+    CREATE FUNCTION private.test_fail_post_ad_task_insert()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $trigger$
+    BEGIN
+      RAISE EXCEPTION 'injected Post Ad task insert failure';
+    END;
+    $trigger$
+  $ddl$;
+  EXECUTE 'CREATE TRIGGER test_fail_post_ad_task_insert
+    BEFORE INSERT ON public.sponsored_tasks
+    FOR EACH ROW EXECUTE FUNCTION private.test_fail_post_ad_task_insert()';
+  SELECT wallet_balance INTO v_balance_before
+  FROM public.advertisers
+  WHERE user_id = '00000000-0000-0000-0000-000000000811';
+  SELECT count(*) INTO v_campaign_count_before_failure
+  FROM public.campaigns
+  WHERE advertiser_id = (
+    SELECT id FROM public.advertisers
+    WHERE user_id = '00000000-0000-0000-0000-000000000811'
+  );
+  v_failure_observed := false;
+  BEGIN
+    PERFORM public.create_post_ad_campaign(
+      'Rollback test', 'Injected task failure after budget reservation',
+      'https://example.com/post/rollback', NULL, 0.005, 0.1, 7,
+      '99999999-9999-4999-8999-999999999999'
+    );
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'injected Post Ad task insert failure' THEN
+      v_failure_observed := true;
+    ELSE
+      RAISE;
+    END IF;
+  END;
+  IF NOT v_failure_observed THEN
+    RAISE EXCEPTION 'Injected failure after reservation was not observed';
+  END IF;
+  IF (SELECT wallet_balance FROM public.advertisers
+      WHERE user_id = '00000000-0000-0000-0000-000000000811')
+        <> v_balance_before
+     OR (SELECT count(*) FROM public.campaigns
+         WHERE advertiser_id = (
+           SELECT id FROM public.advertisers
+           WHERE user_id = '00000000-0000-0000-0000-000000000811'
+         )) <> v_campaign_count_before_failure
+     OR EXISTS (
+       SELECT 1 FROM private.post_ad_financial_ledger
+       WHERE submission_key = '99999999-9999-4999-8999-999999999999'
+     ) THEN
+    RAISE EXCEPTION 'Failed Post Ad creation retained a reservation or partial campaign';
+  END IF;
+  EXECUTE 'DROP TRIGGER test_fail_post_ad_task_insert ON public.sponsored_tasks';
+  EXECUTE 'DROP FUNCTION private.test_fail_post_ad_task_insert()';
+
   v_result := public.create_post_ad_campaign(
     'Approved post', 'A public sponsored post for the integration test',
     'https://example.com/post/approved', NULL, 0.0269, 0.2, 7,

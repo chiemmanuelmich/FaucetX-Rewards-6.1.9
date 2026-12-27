@@ -112,6 +112,8 @@ import {
 import {
   handleTelegramPostAdWizardCallback,
   handleTelegramPostAdWizardMessage,
+  logTelegramPostAdFailure,
+  telegramPostAdUnexpectedFailureMessage,
 } from "../lib/telegram-post-ad-wizard.js";
 
 const router = Router();
@@ -2521,7 +2523,15 @@ router.post("/telegram/webhook", async (req, res) => {
     ) {
       const taskCallback = callback.data?.startsWith("t:") === true;
       const postAdCallback = callback.data?.startsWith("pa:") === true;
+      const postAdWizardCallback = callback.data?.startsWith("paw:") === true;
       const advertiserCallback = callback.data?.startsWith("adw:") === true;
+      const postAdWizardReference = postAdWizardCallback
+        ? logTelegramPostAdFailure(error, {
+          stage: "telegram_callback",
+          functionName: "handleTelegramPostAdWizardCallback",
+          telegramUserId: callback.from.id,
+        })
+        : null;
       const verifiedAdministrator = advertiserCallback
         ? await isVerifiedTelegramAdministrator(callback.from.id)
         : false;
@@ -2546,12 +2556,16 @@ router.post("/telegram/webhook", async (req, res) => {
           ? telegramCampaignFailureMessage(diagnostic, true)
           : advertiserCallback
           ? "<b>⚠️ Campaign action unavailable</b>\n\n<i>We could not complete this campaign step. Use the latest prompt and try again.</i>"
+          : postAdWizardCallback && postAdWizardReference
+          ? telegramPostAdUnexpectedFailureMessage(postAdWizardReference)
           : taskCallback
           ? "Sorry, this task action could not be completed. Please try again."
           : postAdCallback
           ? "Sorry, this sponsored post action could not be completed. Please try again."
           : "Sorry, this request could not be completed. Please try again.",
-        taskCallback || postAdCallback || advertiserCallback ? {} : { replyMarkup: await inlineButtons() },
+        taskCallback || postAdCallback || postAdWizardCallback || advertiserCallback
+          ? {}
+          : { replyMarkup: await inlineButtons() },
       );
     } else if (update.message && isPrivateUserMessage(update.message)) {
       const messageText = update.message.text?.trim() ?? "";

@@ -11,6 +11,8 @@ import {
 import {
   detectTelegramPostAdImageFormat,
   telegramPostAdCostPerViewPrompt,
+  telegramPostAdKnownSubmissionFailure,
+  telegramPostAdUnexpectedFailureMessage,
   parseTelegramPostAdWizardInput,
   telegramPostAdWizardSummary,
 } from "../src/lib/telegram-post-ad-wizard.ts";
@@ -95,6 +97,35 @@ test("Post Ad cost prompt includes the configured minimum in bold", () => {
   const prompt = telegramPostAdCostPerViewPrompt(0.005);
   assert.match(prompt, /💰 Cost per verified view \(USD\)/);
   assert.match(prompt, /<b>Minimum:<\/b> <b>0\.005 USD<\/b>$/);
+});
+
+test("Post Ad submission failures show specific reasons and safe references", () => {
+  const insufficient = telegramPostAdKnownSubmissionFailure({
+    error_code: "insufficient_advertising_balance",
+    required_budget_usd: 10,
+    available_advertising_balance_usd: 4,
+    shortfall_usd: 6,
+  });
+  assert.match(insufficient ?? "", /Advertising Balance is insufficient/);
+  assert.match(insufficient ?? "", /Required:<\/b> \$10 USD/);
+  assert.match(insufficient ?? "", /Available:<\/b> \$4 USD/);
+
+  const minimum = telegramPostAdKnownSubmissionFailure({
+    error_code: "minimum_campaign_budget_not_met",
+    minimum_budget_usd: 0.1,
+  });
+  assert.match(minimum ?? "", /configured minimum of \$0\.1 USD/);
+
+  const invalidCost = telegramPostAdKnownSubmissionFailure({
+    error_code: "post_ad_cost_below_minimum",
+    minimum_cost_per_view_usd: 0.005,
+  });
+  assert.match(invalidCost ?? "", /cost per verified view is below/);
+  assert.equal(telegramPostAdKnownSubmissionFailure({ error_code: "unexpected" }), null);
+  assert.match(
+    telegramPostAdUnexpectedFailureMessage("ref-123"),
+    /Error reference:<\/b> <code>ref-123<\/code>/,
+  );
 });
 
 test("Post Ad review summary includes escaped campaign details and all spending terms", () => {

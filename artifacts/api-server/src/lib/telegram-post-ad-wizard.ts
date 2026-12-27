@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   deleteTelegramMessage,
@@ -10,6 +11,7 @@ import {
 import { getAdminClient } from "./supabaseAdmin.js";
 import { telegramAdvertiserMenu } from "./telegram-advertiser-menu.js";
 import { telegramBotAdminState } from "./telegram-bot-admin-mode.js";
+import { logger } from "./logger.js";
 import {
   cleanupTelegramWizardMessages,
   trackTelegramWizardPrompt,
@@ -134,6 +136,123 @@ function formatAmount(value: unknown, digits = 4): string {
 
 function formatPerViewUsd(value: number): string {
   return value.toFixed(4);
+}
+
+function diagnosticText(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  let text = value.trim();
+  for (const secret of [
+    process.env["SUPABASE_SERVICE_ROLE_KEY"],
+    process.env["TELEGRAM_BOT_TOKEN"],
+    process.env["FAUCETX_INTERNAL_SERVICE_SECRET"],
+  ]) {
+    if (secret) text = text.split(secret).join("[REDACTED]");
+  }
+  return text
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/((?:secret|token|password|api[_-]?key)\s*[=:]\s*)[^,\s;]+/gi, "$1[REDACTED]")
+    .slice(0, 2000);
+}
+
+export function logTelegramPostAdFailure(
+  error: unknown,
+  context: {
+    stage: string;
+    functionName: string;
+    telegramUserId: number;
+    profileId?: string;
+    errorCode?: string;
+  },
+): string {
+  const record = isRecord(error) ? error : {};
+  const nestedContext = isRecord(record.context) ? record.context : {};
+  const referenceId = randomUUID();
+  const errorMessage = error instanceof Error
+    ? error.message
+    : diagnosticText(record.message ?? error) ?? "Unknown error";
+  const httpStatus = typeof record.status === "number"
+    ? record.status
+    : typeof nestedContext.status === "number"
+    ? nestedContext.status
+    : undefined;
+  logger.error({
+    error_reference_id: referenceId,
+    timestamp: new Date().toISOString(),
+    campaign_type: "post_ad",
+    stage: context.stage,
+    function_name: context.functionName,
+    telegram_user_id: context.telegramUserId,
+    ...(context.profileId ? { profile_id: context.profileId } : {}),
+    ...(context.errorCode ? { application_error_code: context.errorCode } : {}),
+    ...(typeof record.code === "string" ? { database_error_code: record.code } : {}),
+    ...(diagnosticText(errorMessage) ? { error_message: diagnosticText(errorMessage) } : {}),
+    ...(diagnosticText(record.details) ? { error_details: diagnosticText(record.details) } : {}),
+    ...(diagnosticText(record.hint) ? { error_hint: diagnosticText(record.hint) } : {}),
+    ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+  }, "Telegram Post Ad campaign submission failed");
+  return referenceId;
+}
+
+export function telegramPostAdKnownSubmissionFailure(result: JsonRecord): string | null {
+  const amount = (value: unknown) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? `$${formatAmount(number)} USD` : null;
+  };
+  switch (result.error_code) {
+    case "insufficient_advertising_balance": {
+      const available = amount(result.available_advertising_balance_usd);
+      const required = amount(result.required_budget_usd) ??
+        (available && Number.isFinite(Number(result.shortfall_usd))
+          ? `$${formatAmount(Number(result.available_advertising_balance_usd) + Number(result.shortfall_usd))} USD`
+          : null);
+      return [
+        "<b>❌ Campaign submission failed</b>",
+        "",
+        "<b>Reason:</b> Your Advertising Balance is insufficient for this campaign.",
+        ...(required ? [`<b>Required:</b> ${required}`] : []),
+        ...(available ? [`<b>Available:</b> ${available}`] : []),
+        "Please add advertising funds and try again.",
+      ].join("\n");
+    }
+    case "minimum_campaign_budget_not_met":
+      return `<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The campaign budget is below the configured minimum of ${amount(result.minimum_budget_usd) ?? "the configured minimum"}.`;
+    case "post_ad_cost_below_minimum":
+      return `<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The cost per verified view is below the configured minimum of ${amount(result.minimum_cost_per_view_usd) ?? "the configured minimum"}.`;
+    case "invalid_campaign_values":
+      if (result.error === "Platform charge must be less than the total cost per view" ||
+          result.error === "The configured conversion does not produce a positive FCX reward") {
+        return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The cost per verified view is invalid. Review the cost and platform charge, then try again.";
+      }
+      if (result.error === "Cost per view, budget, or duration is invalid") {
+        return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The cost per verified view, campaign budget, or campaign duration is invalid. Review the campaign details and try again.";
+      }
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> One or more campaign fields or pricing values are invalid. Review the campaign details and try again.";
+    case "invalid_fields":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> One or more campaign fields or pricing values are invalid. Review the campaign details and try again.";
+    case "budget_below_view_cost":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The budget must cover at least one verified view at the selected cost.";
+    case "pricing_unavailable":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> Post Ad pricing settings are unavailable or invalid. Please try again later.";
+    case "invalid_url":
+    case "invalid_image_url":
+    case "invalid_image_format":
+      return `<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> ${escapeHtml(typeof result.error === "string" ? result.error : "The post URL or image is invalid.")}`;
+    case "advertiser_unavailable":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> An active advertiser account linked to this Telegram account could not be verified.";
+    case "wizard_unavailable":
+    case "wizard_stale":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> This campaign review is no longer current. Reopen the latest Post Ad draft and submit it again.";
+    case "idempotency_conflict":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> This submission was already used for different campaign details. Reopen the draft and review its saved details.";
+    case "unauthorized":
+      return "<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> The submission could not be authenticated. Please reopen the Post Ad draft and try again.";
+    default:
+      return null;
+  }
+}
+
+export function telegramPostAdUnexpectedFailureMessage(referenceId: string): string {
+  return `<b>❌ Campaign submission failed</b>\n\n<b>Reason:</b> Campaign creation could not be completed because of an unexpected application or database failure.\n\n<b>Error reference:</b> <code>${referenceId}</code>\n\n<i>Your saved draft is unchanged. Check My Ads before retrying.</i>`;
 }
 
 function currentControls() {
@@ -774,56 +893,6 @@ async function showSubmission(
   wizard: Wizard,
 ): Promise<void> {
   if (result.success !== true) {
-    if (result.error_code === "insufficient_advertising_balance") {
-      const available = Number(result.available_advertising_balance_usd);
-      const shortfall = Number(result.shortfall_usd);
-      await sendTelegramMessage(
-        chatId,
-        `<b>⚠️ Not enough advertising balance</b>\n\n<b>Available:</b> $${formatAmount(available)} USD\n<b>Additional funds needed:</b> $${formatAmount(shortfall)} USD\n\n<i>Your campaign was not created and no funds were reserved. Add advertising funds, then tap Ads → New Ad → New Post Ad to resume.</i>`,
-        {
-          replyMarkup: {
-            keyboard: [["💰 Balance", "📊 Ads"], ["🏠 Home"]],
-            resize_keyboard: true,
-            is_persistent: true,
-          },
-        },
-      );
-      return;
-    }
-    if (result.error_code === "minimum_campaign_budget_not_met") {
-      await sendTelegramMessage(
-        chatId,
-        `<b>⚠️ Minimum campaign budget not met</b>\n\n<i>The minimum budget is $${formatAmount(result.minimum_budget_usd)} USD. Edit the budget and submit again.</i>`,
-        { replyMarkup: reviewMarkup(wizard) },
-      );
-      return;
-    }
-    if (result.error_code === "post_ad_cost_below_minimum") {
-      await sendTelegramMessage(
-        chatId,
-        `<b>⚠️ Cost below minimum</b>\n\n<i>The minimum total advertiser cost is $${formatAmount(result.minimum_cost_per_view_usd)} USD per verified view. Edit the cost and submit again.</i>`,
-        { replyMarkup: reviewMarkup(wizard) },
-      );
-      return;
-    }
-    if (
-      result.error_code === "invalid_url" ||
-      result.error_code === "invalid_image_url" ||
-      result.error_code === "invalid_image_format" ||
-      result.error_code === "invalid_campaign_values" ||
-      result.error_code === "pricing_unavailable" ||
-      result.error_code === "post_ad_cost_below_minimum"
-    ) {
-      const errorText = typeof result.error === "string"
-        ? result.error
-        : "Review the Post Ad details and try again.";
-      await sendTelegramMessage(
-        chatId,
-        `<b>⚠️ Campaign details need attention</b>\n\n<i>${escapeHtml(errorText)}</i>`,
-        { replyMarkup: reviewMarkup(wizard) },
-      );
-      return;
-    }
     if (result.admin_test === true && typeof result.admin_test_campaign_id === "string") {
       await sendTelegramMessage(
         chatId,
@@ -832,18 +901,41 @@ async function showSubmission(
       );
       return;
     }
-    await sendTelegramMessage(
-      chatId,
-      "<b>⚠️ Campaign was not submitted</b>\n\n<i>Review your campaign details and try again. No campaign or reservation was confirmed.</i>",
-      { replyMarkup: reviewMarkup(wizard) },
+    const knownFailure = telegramPostAdKnownSubmissionFailure(result);
+    if (knownFailure) {
+      await sendTelegramMessage(chatId, knownFailure, { replyMarkup: reviewMarkup(wizard) });
+      return;
+    }
+    const referenceId = logTelegramPostAdFailure(
+      new Error(typeof result.error === "string" ? result.error : "Unrecognized submission result"),
+      {
+        stage: "submission_result",
+        functionName: wizard.admin_test_mode
+          ? "submit_telegram_admin_post_test_campaign"
+          : "submit_telegram_post_ad_wizard",
+        telegramUserId: wizard.telegram_user_id,
+        profileId: wizard.profile_id,
+        ...(typeof result.error_code === "string" ? { errorCode: result.error_code } : {}),
+      },
     );
+    await sendTelegramMessage(chatId, telegramPostAdUnexpectedFailureMessage(referenceId), {
+      replyMarkup: reviewMarkup(wizard),
+    });
     return;
   }
-  await sendTelegramMessage(
+  const delivered = await sendTelegramMessage(
     chatId,
     `<b>✅ Post Ad submitted for approval</b>\n\n<i>Your campaign is pending administrator review. It is not visible to users earning rewards until approved.</i>\n\n<b>Status:</b> Pending approval\n<b>Campaign reference:</b> <code>${escapeHtml(String(result.campaign_id))}</code>\n<b>Campaign task:</b> <code>${escapeHtml(String(result.task_id))}</code>`,
     { replyMarkup: telegramAdvertiserMenu("📊 Ads")?.replyMarkup },
   );
+  if (!delivered) {
+    logTelegramPostAdFailure(new Error("Telegram success notification was not delivered"), {
+      stage: "post_commit_notification",
+      functionName: "sendMessage",
+      telegramUserId: wizard.telegram_user_id,
+      profileId: wizard.profile_id,
+    });
+  }
 }
 
 export async function handleTelegramPostAdWizardCallback(
@@ -925,23 +1017,61 @@ export async function handleTelegramPostAdWizardCallback(
     const submitRpc = wizard.admin_test_mode
       ? "submit_telegram_admin_post_test_campaign"
       : "submit_telegram_post_ad_wizard";
-    const { data: result, error: submitError } = await linked.admin.rpc(submitRpc, {
+    let result: unknown;
+    let submitError: unknown;
+    try {
+      const response = await linked.admin.rpc(submitRpc, {
         p_profile_id: linked.profileId,
         p_telegram_user_id: callback.from.id,
         p_wizard_id: wizard.id,
         p_expected_version: version,
       });
-      if (submitError) {
-        console.error("Telegram Post Ad submission RPC failed", {
-          rpc: submitRpc,
-          database_error_code: submitError.code ?? "unknown",
-          database_error_message: submitError.message,
-          database_error_details: submitError.details ?? null,
-        });
-        throw new Error("Unable to confirm Post Ad submission. Check My Ads before retrying.");
-      }
+      result = response.data;
+      submitError = response.error;
+    } catch (error) {
+      const referenceId = logTelegramPostAdFailure(error, {
+        stage: "rpc_transport",
+        functionName: submitRpc,
+        telegramUserId: callback.from.id,
+        profileId: linked.profileId,
+      });
+      await sendTelegramMessage(
+        chat.id,
+        telegramPostAdUnexpectedFailureMessage(referenceId),
+        { replyMarkup: reviewMarkup(wizard) },
+      );
+      return true;
+    }
+    if (submitError) {
+      const referenceId = logTelegramPostAdFailure(submitError, {
+        stage: "rpc",
+        functionName: submitRpc,
+        telegramUserId: callback.from.id,
+        profileId: linked.profileId,
+      });
+      await sendTelegramMessage(
+        chat.id,
+        telegramPostAdUnexpectedFailureMessage(referenceId),
+        { replyMarkup: reviewMarkup(wizard) },
+      );
+      return true;
+    }
     if (!isRecord(result)) {
-      throw new Error("Unable to confirm Post Ad submission. Check My Ads before retrying.");
+      const referenceId = logTelegramPostAdFailure(
+        new Error("Submission RPC returned an invalid response"),
+        {
+          stage: "rpc_response",
+          functionName: submitRpc,
+          telegramUserId: callback.from.id,
+          profileId: linked.profileId,
+        },
+      );
+      await sendTelegramMessage(
+        chat.id,
+        telegramPostAdUnexpectedFailureMessage(referenceId),
+        { replyMarkup: reviewMarkup(wizard) },
+      );
+      return true;
     }
     await showSubmission(chat.id, result, wizard);
     return true;

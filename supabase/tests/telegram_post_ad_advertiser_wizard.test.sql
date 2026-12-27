@@ -1,6 +1,6 @@
 BEGIN;
 
-SELECT plan(31);
+SELECT plan(33);
 
 SET LOCAL ROLE postgres;
 INSERT INTO auth.users (id) VALUES
@@ -244,6 +244,18 @@ SELECT is(
   (SELECT submit_result->>'error_code' FROM post_ad_wizard_test_state),
   'insufficient_advertising_balance',
   'insufficient advertising balance prevents campaign submission'
+);
+SELECT ok(
+  (SELECT submit_result->>'available_advertising_balance_usd' = '0.05'
+      AND submit_result->>'shortfall_usd' = '0.15'
+   FROM post_ad_wizard_test_state),
+  'insufficient balance response includes exact required, available, and shortfall amounts'
+);
+SELECT is(
+  (SELECT wallet_balance FROM public.advertisers
+   WHERE user_id = '00000000-0000-0000-0000-000000009701'),
+  0.05::numeric,
+  'failed funding check leaves advertiser balance unchanged'
 );
 SELECT is(
   (SELECT count(*) FROM public.campaigns
