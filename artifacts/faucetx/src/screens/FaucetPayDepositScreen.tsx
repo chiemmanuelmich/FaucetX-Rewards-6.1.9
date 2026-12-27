@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../lib/auth';
 import { getInitData, tg } from '../lib/telegram';
-import { apiUrl } from '../lib/apiBase';
+import { apiUrl, resolveApiOrigin } from '../lib/apiBase';
 
 type Deposit = {
   id: string;
@@ -184,7 +184,7 @@ export function FaucetPayDepositScreen({ referenceId }: { referenceId: string })
       const url = new URL(data.checkout_url);
       if (
         url.protocol !== 'https:' ||
-        url.origin !== new URL(apiUrl('/')).origin ||
+        url.origin !== resolveApiOrigin(apiUrl('/'), window.location.origin) ||
         url.pathname !== '/api/ad-deposit/faucetpay/checkout/handoff' ||
         !/^[0-9a-f]{64}$/.test(url.searchParams.get('token') ?? '')
       ) {
