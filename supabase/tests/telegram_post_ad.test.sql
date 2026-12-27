@@ -1,6 +1,6 @@
 BEGIN;
 
-SELECT plan(46);
+SELECT plan(48);
 
 SET LOCAL request.jwt.claim.role = 'service_role';
 
@@ -814,6 +814,40 @@ SELECT ok(
      (SELECT value->>'task_id' FROM telegram_post_ad_test_state
       WHERE key = 'advertiser_dashboard_controls')),
   'dashboard preserves deleted campaign history and includes funding in its funded total'
+);
+SELECT ok(
+  has_function_privilege('authenticated', 'public.get_available_post_ads()', 'EXECUTE')
+  AND has_function_privilege('authenticated', 'public.start_post_ad_view_session(uuid)', 'EXECUTE')
+  AND has_function_privilege('authenticated', 'public.open_post_ad_view(uuid)', 'EXECUTE')
+  AND has_function_privilege('authenticated', 'public.check_post_ad_view_eligibility(uuid)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.get_available_post_ads()', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.start_post_ad_view_session(uuid)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.open_post_ad_view(uuid)', 'EXECUTE')
+  AND NOT has_function_privilege('anon', 'public.check_post_ad_view_eligibility(uuid)', 'EXECUTE'),
+  'restored serving RPCs are executable by authenticated users only'
+);
+SELECT ok(
+  (
+    SELECT count(*) = 5 AND bool_and(
+      prosecdef
+      AND proconfig @> ARRAY['search_path=pg_catalog, public, private']::text[]
+    )
+    FROM pg_proc
+    WHERE oid IN (
+      'private.finish_post_ad_campaign(uuid)'::regprocedure,
+      'public.get_available_post_ads()'::regprocedure,
+      'public.start_post_ad_view_session(uuid)'::regprocedure,
+      'public.open_post_ad_view(uuid)'::regprocedure,
+      'public.check_post_ad_view_eligibility(uuid)'::regprocedure
+    )
+  )
+  AND NOT has_function_privilege(
+    'authenticated', 'private.finish_post_ad_campaign(uuid)', 'EXECUTE'
+  )
+  AND NOT has_function_privilege(
+    'anon', 'private.finish_post_ad_campaign(uuid)', 'EXECUTE'
+  ),
+  'serving functions use restricted SECURITY DEFINER settings and keep the refund helper private'
 );
 
 SELECT * FROM finish();
