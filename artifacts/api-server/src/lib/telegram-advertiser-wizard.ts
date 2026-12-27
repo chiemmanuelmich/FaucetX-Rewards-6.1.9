@@ -617,9 +617,48 @@ function isPostAdCampaignView(value: unknown): value is TelegramPostAdCampaignVi
     typeof value.task_id === "string";
 }
 
-function postAdManagementCallback(taskId: string, action: "p" | "r"): string {
-  const requestKey = randomUUID().replaceAll("-", "").slice(0, 20);
+function postAdManagementCallback(
+  taskId: string,
+  action: "p" | "r" | "f0" | "em" | "et" | "ed" | "eu" | "ei" | "d0" | "dc" | "dx",
+  requestKey = randomUUID().replaceAll("-", "").slice(0, 20),
+): string {
   return `pm:${taskId}:${action}:${requestKey}`;
+}
+
+function postAdActionField(action: string): string | null {
+  return ({
+    et: "title",
+    ed: "description",
+    eu: "original_post_url",
+    ei: "post_image_url",
+  } as Record<string, string>)[action] ?? null;
+}
+
+async function managePostAdAdvertiserAction(
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  telegramId: number,
+  taskId: string,
+  action: string,
+  requestKey: string,
+  amountUsd: number | null = null,
+  changes: JsonRecord = {},
+): Promise<JsonRecord> {
+  const { data, error } = await linked.admin.rpc(
+    "manage_telegram_post_ad_advertiser_action",
+    {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_task_id: taskId,
+      p_action: action,
+      p_request_key: requestKey,
+      p_amount_usd: amountUsd,
+      p_changes: changes,
+    },
+  );
+  if (error || !isRecord(data)) {
+    throw new Error(error?.message ?? "Unable to update this Post Ad campaign.");
+  }
+  return data;
 }
 
 async function showPostAdCampaignCategory(chatId: number, telegramId: number): Promise<void> {
@@ -656,6 +695,9 @@ async function showPostAdCampaignCategory(chatId: number, telegramId: number): P
       const dashboard = telegramPostAdCampaignDashboard(campaign, {
         pause: postAdManagementCallback(campaign.task_id, "p"),
         resume: postAdManagementCallback(campaign.task_id, "r"),
+        edit: postAdManagementCallback(campaign.task_id, "em"),
+        fund: postAdManagementCallback(campaign.task_id, "f0"),
+        delete: postAdManagementCallback(campaign.task_id, "d0"),
       });
       await sendTelegramMessage(chatId, dashboard.text, {
         ...(dashboard.replyMarkup ? { replyMarkup: dashboard.replyMarkup } : {}),
@@ -690,6 +732,182 @@ async function showPostAdCampaignCategory(chatId: number, telegramId: number): P
         },
       },
     );
+  }
+}
+
+async function showPostAdEditMenu(
+  chatId: number,
+  taskId: string,
+): Promise<void> {
+  await sendTelegramMessage(
+    chatId,
+    "<b>✏️ Edit Post Ad</b>\n\n<i>Choose a campaign detail. Pricing, rewards, view limits, and duration cannot be changed here.</i>",
+    {
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "Title", callback_data: postAdManagementCallback(taskId, "et") },
+            { text: "Description", callback_data: postAdManagementCallback(taskId, "ed") },
+          ],
+          [
+            { text: "Original post URL", callback_data: postAdManagementCallback(taskId, "eu") },
+            { text: "Post image", callback_data: postAdManagementCallback(taskId, "ei") },
+          ],
+        ],
+      },
+    },
+  );
+}
+
+async function handlePostAdManagementCallback(
+  callback: {
+    id: string;
+    from: { id: number };
+    data: string;
+    message: { chat: { id: number; type: string } };
+  },
+  taskId: string,
+  action: string,
+  requestKey: string,
+): Promise<void> {
+  const chat = callback.message.chat;
+  const linked = await identity(callback.from.id);
+  if (!linked?.advertiserId) {
+    await sendTelegramMessage(chat.id, "<b>🔗 Link your account</b>\n\n<i>Connect an active advertiser account before managing Post Ad campaigns.</i>");
+    return;
+  }
+  if (action === "p" || action === "r") {
+    const { data, error } = await linked.admin.rpc(
+      "manage_telegram_post_ad_advertiser_campaign",
+      {
+        p_profile_id: linked.profileId,
+        p_telegram_user_id: callback.from.id,
+        p_task_id: taskId,
+        p_action: action === "p" ? "pause" : "resume",
+        p_request_key: requestKey,
+      },
+    );
+    if (error || !isRecord(data) || data.success !== true) {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Post Ad action not completed</b>\n\n<i>The campaign could not be updated. Refresh My Post Ads and try again.</i>");
+      return;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      `<b>✅ Post Ad campaign ${data.status === "paused" ? "paused" : "resumed"}</b>\n\n<i>Its advertiser funds were not changed.</i>`,
+    );
+    await showPostAdCampaignCategory(chat.id, callback.from.id);
+    return;
+  }
+
+  const field = postAdActionField(action);
+  if (action === "em") {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "edit_menu", requestKey,
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chat.id, `<b>⚠️ Edit unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This campaign cannot be edited in its current state.")}</i>`);
+      return;
+    }
+    await showPostAdEditMenu(chat.id, taskId);
+    return;
+  }
+  if (action === "f0") {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "fund_prompt", requestKey,
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chat.id, `<b>⚠️ Funding unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This campaign cannot be funded in its current state.")}</i>`);
+      return;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      `<b>💰 Add Post Ad funds</b>\n\n<b>Campaign balance:</b> $${escapeHtml(result.campaign_balance_usd)} USD\n<b>Available Advertising Balance:</b> $${escapeHtml(result.advertising_balance_usd)} USD\n\n<i>Enter the amount to transfer, with up to four decimal places. This transfer comes from your Advertising Balance.</i>`,
+      {
+        replyMarkup: {
+          inline_keyboard: [[{
+            text: "Cancel",
+            callback_data: postAdManagementCallback(taskId, "dx", requestKey),
+          }]],
+        },
+      },
+    );
+    return;
+  }
+  if (field) {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "edit_prompt", requestKey, null, { field },
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chat.id, `<b>⚠️ Edit unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This campaign cannot be edited in its current state.")}</i>`);
+      return;
+    }
+    const prompt = ({
+      title: "Enter a new title (3–100 characters).",
+      description: "Enter a new description (10–2,000 characters).",
+      original_post_url: "Enter a public HTTPS post URL.",
+      post_image_url: "Send the public HTTPS URL of an image uploaded through the Post Ad image uploader, or enter none to remove the image.",
+    } as Record<string, string>)[field]!;
+    await sendTelegramMessage(
+      chat.id,
+      `<b>✏️ Edit Post Ad</b>\n\n<i>${prompt}</i>\n\nSend /cancel to abandon this edit.`,
+      {
+        replyMarkup: {
+          inline_keyboard: [[{
+            text: "Cancel",
+            callback_data: postAdManagementCallback(taskId, "dx", requestKey),
+          }]],
+        },
+      },
+    );
+    return;
+  }
+  if (action === "d0") {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "delete_prompt", requestKey,
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chat.id, `<b>⚠️ Delete unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This campaign cannot be deleted in its current state.")}</i>`);
+      return;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      "<b>🗑 Delete Post Ad?</b>\n\n<i>Delivery will stop. Unused funds are returned to your Advertising Balance; completed views remain settled. Campaign history is preserved.</i>",
+      {
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: "🗑 Confirm Delete", callback_data: postAdManagementCallback(taskId, "dc", requestKey) },
+            { text: "Cancel", callback_data: postAdManagementCallback(taskId, "dx", requestKey) },
+          ]],
+        },
+      },
+    );
+    return;
+  }
+  if (action === "dx") {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "cancel", requestKey,
+    );
+    await sendTelegramMessage(
+      chat.id,
+      result.success === true
+        ? "<b>↩️ Post Ad action cancelled</b>\n\n<i>No campaign funds or settings were changed.</i>"
+        : `<b>⚠️ Action unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This action has expired.")}</i>`,
+    );
+    return;
+  }
+  if (action === "dc") {
+    const result = await managePostAdAdvertiserAction(
+      linked, callback.from.id, taskId, "delete_confirm", requestKey,
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chat.id, `<b>⚠️ Delete not completed</b>\n\n<i>${escapeHtml(result.reason ?? "This campaign could not be deleted.")}</i>`);
+      return;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      `<b>✅ Post Ad deleted</b>\n\n<b>Refunded to Advertising Balance:</b> $${escapeHtml(result.refunded_usd ?? 0)} USD`,
+    );
+    await showPostAdCampaignCategory(chat.id, callback.from.id);
   }
 }
 
@@ -743,39 +961,18 @@ export async function handleTelegramAdvertiserCampaignCallback(
   if (callback.data?.startsWith("pm:")) {
     const chat = callback.message?.chat;
     if (!chat || chat.type !== "private" || chat.id !== callback.from.id) return true;
-    const match = /^pm:([0-9a-f]{8}-[0-9a-f-]{27}):(p|r):([A-Za-z0-9_-]{20})$/i.exec(callback.data);
+    const match = /^pm:([0-9a-f]{8}-[0-9a-f-]{27}):(p|r|f0|em|et|ed|eu|ei|d0|dc|dx):([A-Za-z0-9_-]{20})$/i.exec(callback.data);
     if (!match) {
       await sendTelegramMessage(chat.id, "<b>⚠️ Post Ad action unavailable</b>\n\n<i>This button is invalid or has expired. Open My Post Ads for the latest campaign controls.</i>");
       return true;
     }
     const [, taskId, action, requestKey] = match;
-    const linked = await identity(callback.from.id);
-    if (!linked?.advertiserId) {
-      await sendTelegramMessage(chat.id, "<b>🔗 Link your account</b>\n\n<i>Connect an active advertiser account before managing Post Ad campaigns.</i>");
-      return true;
-    }
-    const { data, error } = await linked.admin.rpc(
-      "manage_telegram_post_ad_advertiser_campaign",
-      {
-        p_profile_id: linked.profileId,
-        p_telegram_user_id: callback.from.id,
-        p_task_id: taskId,
-        p_action: action === "p" ? "pause" : "resume",
-        p_request_key: requestKey,
-      },
-    );
-    if (error || !isRecord(data) || data.success !== true) {
-      await sendTelegramMessage(
-        chat.id,
-        "<b>⚠️ Post Ad action not completed</b>\n\n<i>The campaign could not be updated. Refresh My Post Ads and try again.</i>",
-      );
-      return true;
-    }
-    await sendTelegramMessage(
-      chat.id,
-      `<b>✅ Post Ad campaign ${data.status === "paused" ? "paused" : "resumed"}</b>\n\n<i>Its advertiser funds were not changed.</i>`,
-    );
-    await showPostAdCampaignCategory(chat.id, callback.from.id);
+    await handlePostAdManagementCallback(callback as {
+      id: string;
+      from: { id: number };
+      data: string;
+      message: { chat: { id: number; type: string } };
+    }, taskId!, action!, requestKey!);
     return true;
   }
   if (
@@ -814,6 +1011,69 @@ export async function handleTelegramAdvertiserCampaignText(
 ): Promise<boolean> {
   const linked = await identity(telegramId);
   if (!linked) return false;
+  const { data: postAdPending, error: postAdPendingError } = await linked.admin.rpc(
+    "get_telegram_post_ad_advertiser_pending_action",
+    { p_profile_id: linked.profileId, p_telegram_user_id: telegramId },
+  );
+  if (postAdPendingError || !isRecord(postAdPending)) {
+    throw new Error("Unable to check for a pending Post Ad action.");
+  }
+  if (postAdPending.found === true &&
+      typeof postAdPending.task_id === "string" &&
+      typeof postAdPending.request_key === "string" &&
+      typeof postAdPending.action_type === "string") {
+    const input = rawText.trim();
+    if (input.toLowerCase() === "/cancel") {
+      const result = await managePostAdAdvertiserAction(
+        linked, telegramId, postAdPending.task_id, "cancel", postAdPending.request_key,
+      );
+      await sendTelegramMessage(
+        chatId,
+        result.success === true
+          ? "<b>↩️ Post Ad action cancelled</b>\n\n<i>No campaign funds or settings were changed.</i>"
+          : `<b>⚠️ Action unavailable</b>\n\n<i>${escapeHtml(result.reason ?? "This action has expired.")}</i>`,
+      );
+      return true;
+    }
+
+    let amountUsd: number | null = null;
+    let changes: JsonRecord = {};
+    if (postAdPending.action_type === "funding") {
+      if (!/^\d+(?:\.\d{1,4})?$/.test(input)) {
+        await sendTelegramMessage(chatId, "<b>⚠️ Invalid funding amount</b>\n\n<i>Enter a positive USD amount with up to four decimal places, or /cancel.</i>");
+        return true;
+      }
+      amountUsd = Number(input);
+      if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+        await sendTelegramMessage(chatId, "<b>⚠️ Invalid funding amount</b>\n\n<i>Enter a positive USD amount, or /cancel.</i>");
+        return true;
+      }
+    } else if (postAdPending.action_type === "edit" &&
+        typeof postAdPending.field === "string") {
+      changes = { value: input };
+    } else {
+      return false;
+    }
+    const result = await managePostAdAdvertiserAction(
+      linked,
+      telegramId,
+      postAdPending.task_id,
+      "complete_input",
+      postAdPending.request_key,
+      amountUsd,
+      changes,
+    );
+    if (result.success !== true) {
+      await sendTelegramMessage(chatId, `<b>⚠️ Post Ad action was not completed</b>\n\n<i>${escapeHtml(result.reason ?? "Check the value and campaign state, then retry.")}</i>`);
+      return true;
+    }
+    const text = postAdPending.action_type === "funding"
+      ? `<b>✅ Post Ad funded</b>\n\n<b>Transferred:</b> $${escapeHtml(result.amount_usd)} USD`
+      : `<b>✅ Post Ad updated</b>\n\n<i>${escapeHtml(postAdPending.field)} changed successfully.</i>`;
+    await sendTelegramMessage(chatId, text);
+    await showPostAdCampaignCategory(chatId, telegramId);
+    return true;
+  }
   const { data: pending, error } = await linked.admin.rpc(
     "get_telegram_advertiser_campaign_pending_action",
     { p_profile_id: linked.profileId, p_telegram_user_id: telegramId },

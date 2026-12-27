@@ -86,6 +86,7 @@ export type TelegramPostAdCampaignView = {
   post_image_url: unknown;
   campaign_status: unknown;
   task_status: unknown;
+  is_deleted?: unknown;
   budget_usd: unknown;
   reserved_usd: unknown;
   view_reward_spend_usd: unknown;
@@ -135,7 +136,9 @@ export function telegramPostAdCampaignStatus(
   now = new Date(),
   completedViews = 0,
   maxViews = 0,
+  isDeleted = false,
 ): string {
+  if (isDeleted) return "Deleted";
   const campaign = typeof campaignStatus === "string" ? campaignStatus : "";
   const task = typeof taskStatus === "string" ? taskStatus : "";
   const expiration = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
@@ -155,7 +158,13 @@ export function telegramPostAdCampaignStatus(
 
 export function telegramPostAdCampaignDashboard(
   campaign: TelegramPostAdCampaignView,
-  managementCallbacks?: { pause: string; resume: string },
+  managementCallbacks?: {
+    pause: string;
+    resume: string;
+    edit: string;
+    fund: string;
+    delete: string;
+  },
   now = new Date(),
 ): {
   text: string;
@@ -177,6 +186,7 @@ export function telegramPostAdCampaignDashboard(
     now,
     financials.totalVerifiedViews,
     maxViews,
+    campaign.is_deleted === true,
   );
   const postUrl = typeof campaign.original_post_url === "string"
     ? campaign.original_post_url
@@ -212,16 +222,31 @@ export function telegramPostAdCampaignDashboard(
     ? campaign.campaign_status
     : "";
   const taskStatus = typeof campaign.task_status === "string" ? campaign.task_status : "";
-  const action = status === "Active" && statusValue === "active" &&
-      taskStatus === "active" && managementCallbacks
-    ? { text: "⏸ Pause", callback_data: managementCallbacks.pause }
-    : status === "Paused" && statusValue === "paused" &&
-        taskStatus === "paused" && managementCallbacks
-    ? { text: "▶️ Resume", callback_data: managementCallbacks.resume }
-    : null;
+  const active = statusValue === "active" && taskStatus === "active";
+  const paused = statusValue === "paused" && taskStatus === "paused";
+  const pending = statusValue === "pending_approval" && taskStatus === "pending_approval";
+  const rejected = statusValue === "rejected" && taskStatus === "rejected";
+  const expired = status === "Expired";
+  const actions: Array<{ text: string; callback_data: string }> = [];
+  if (managementCallbacks && !campaign.is_deleted && (active || paused || pending || rejected)) {
+    if (active && !expired) {
+      actions.push({ text: "⏸ Pause", callback_data: managementCallbacks.pause });
+    } else if (paused && !expired) {
+      actions.push({ text: "▶️ Resume", callback_data: managementCallbacks.resume });
+    }
+    if (!expired && (active || paused || pending)) {
+      actions.push({ text: "✏️ Edit", callback_data: managementCallbacks.edit });
+    }
+    if (!expired && (active || paused)) {
+      actions.push({ text: "💰 Fund", callback_data: managementCallbacks.fund });
+    }
+    actions.push({ text: "🗑 Delete", callback_data: managementCallbacks.delete });
+  }
   return {
     text,
-    ...(action ? { replyMarkup: { inline_keyboard: [[action]] } } : {}),
+    ...(actions.length
+      ? { replyMarkup: { inline_keyboard: [actions] } }
+      : {}),
   };
 }
 

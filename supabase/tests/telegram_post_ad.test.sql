@@ -1,6 +1,6 @@
 BEGIN;
 
-SELECT plan(35);
+SELECT plan(46);
 
 SET LOCAL request.jwt.claim.role = 'service_role';
 
@@ -653,6 +653,167 @@ SELECT throws_ok(
   'P0001',
   'Post Ad campaign not found for this advertiser',
   'campaign pause rejects a task belonging to another advertiser'
+);
+INSERT INTO telegram_post_ad_test_state VALUES (
+  'advertiser_wallet_before_funding',
+  jsonb_build_object('balance', (
+    SELECT wallet_balance FROM public.advertisers
+    WHERE user_id = '00000000-0000-0000-0000-000000009501'
+  ))
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'fund_prompt', 'post-ad-fund-key-001', NULL, '{}'::jsonb
+  )->>'status',
+  'awaiting_amount',
+  'advertiser can start an idempotent funding request for an active Post Ad'
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'complete_input', 'post-ad-fund-key-001', 0.05, '{}'::jsonb
+  )->>'success',
+  'true',
+  'advertiser can fund a Post Ad from their Advertising Balance'
+);
+SELECT ok(
+  (SELECT budget = 0.15 AND post_ad_max_views = 30
+   FROM public.campaigns
+   WHERE id = (SELECT (value->>'campaign_id')::uuid
+               FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls'))
+  AND (SELECT target_count = 30 AND max_participants = 30
+       FROM public.sponsored_tasks
+       WHERE id = (SELECT (value->>'task_id')::uuid
+                   FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls'))
+  AND (SELECT count(*) = 1 AND sum(amount_usd) = 0.05
+       FROM private.post_ad_financial_ledger
+       WHERE idempotency_key = 'post-ad-funding:post-ad-fund-key-001'
+         AND entry_type = 'funding')
+  AND (SELECT wallet_balance =
+         (SELECT (value->>'balance')::numeric FROM telegram_post_ad_test_state
+          WHERE key = 'advertiser_wallet_before_funding') - 0.05
+       FROM public.advertisers WHERE user_id = '00000000-0000-0000-0000-000000009501'),
+  'funding updates campaign capacity, task capacity, one ledger row, and wallet balance together'
+);
+SELECT ok(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'complete_input', 'post-ad-fund-key-001', 0.05, '{}'::jsonb
+  )->>'duplicate' = 'true'
+  AND (SELECT count(*) = 1 FROM private.post_ad_financial_ledger
+       WHERE idempotency_key = 'post-ad-funding:post-ad-fund-key-001'),
+  'repeated funding completion does not debit or ledger funds twice'
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'edit_prompt', 'post-ad-edit-key-001', NULL, '{"field":"title"}'::jsonb
+  )->>'status',
+  'awaiting_value',
+  'advertiser can begin a supported non-financial campaign edit'
+);
+SELECT ok(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'complete_input', 'post-ad-edit-key-001', NULL,
+    '{"value":"Updated advertiser dashboard controls"}'::jsonb
+  )->>'success' = 'true'
+  AND (SELECT name = 'Updated advertiser dashboard controls'
+       FROM public.campaigns
+       WHERE id = (SELECT (value->>'campaign_id')::uuid
+                   FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls'))
+  AND (SELECT title = 'Updated advertiser dashboard controls'
+       FROM public.sponsored_tasks
+       WHERE id = (SELECT (value->>'task_id')::uuid
+                   FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls')),
+  'editing synchronizes the campaign and Post Ad task without changing financial fields'
+);
+SELECT throws_ok(
+  $$SELECT public.manage_telegram_post_ad_advertiser_action(
+      '00000000-0000-0000-0000-000000009506', 99506,
+      (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+        WHERE key = 'advertiser_dashboard_controls'),
+      'edit_menu', 'post-ad-other-owner-edit-01', NULL, '{}'::jsonb
+    )$$,
+  'P0001',
+  'Post Ad campaign not found for this advertiser',
+  'Post Ad edit menu rejects an advertiser who does not own the campaign'
+);
+SELECT is(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'delete_prompt', 'post-ad-delete-key-01', NULL, '{}'::jsonb
+  )->>'status',
+  'awaiting_confirmation',
+  'deletion requires an explicit confirmation request'
+);
+WITH deleted AS (
+  SELECT public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'delete_confirm', 'post-ad-delete-key-01', NULL, '{}'::jsonb
+) AS result
+)
+SELECT ok(
+  (SELECT result->>'success' = 'true'
+      AND (result->>'refunded_usd')::numeric = 0.15
+   FROM deleted)
+  AND (SELECT status = 'completed' AND post_ad_refunded_usd = 0.15
+       FROM public.campaigns
+       WHERE id = (SELECT (value->>'campaign_id')::uuid
+                   FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls'))
+  AND (SELECT status = 'cancelled'
+       FROM public.sponsored_tasks
+       WHERE id = (SELECT (value->>'task_id')::uuid
+                   FROM telegram_post_ad_test_state WHERE key = 'advertiser_dashboard_controls'))
+  AND (SELECT amount_usd = 0.15 AND entry_type = 'refund'
+       FROM private.post_ad_financial_ledger
+       WHERE idempotency_key = 'post-ad-delete-refund:' ||
+         (SELECT (value->>'campaign_id') FROM telegram_post_ad_test_state
+          WHERE key = 'advertiser_dashboard_controls')),
+  'confirmed deletion stops task delivery and refunds only the unused campaign funds'
+);
+SELECT ok(
+  public.manage_telegram_post_ad_advertiser_action(
+    '00000000-0000-0000-0000-000000009501', 99501,
+    (SELECT (value->>'task_id')::uuid FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls'),
+    'delete_confirm', 'post-ad-delete-key-01', NULL, '{}'::jsonb
+  )->>'duplicate' = 'true'
+  AND (SELECT wallet_balance =
+         (SELECT (value->>'balance')::numeric + 0.10 FROM telegram_post_ad_test_state
+          WHERE key = 'advertiser_wallet_before_funding')
+       FROM public.advertisers WHERE user_id = '00000000-0000-0000-0000-000000009501')
+  AND (SELECT count(*) = 1 FROM private.post_ad_financial_ledger
+       WHERE idempotency_key = 'post-ad-delete-refund:' ||
+         (SELECT (value->>'campaign_id') FROM telegram_post_ad_test_state
+          WHERE key = 'advertiser_dashboard_controls')),
+  'repeated deletion confirmation does not issue a second refund'
+);
+SELECT ok(
+  (SELECT campaign->>'is_deleted' = 'true'
+     AND (campaign->>'reserved_usd')::numeric = 0.15
+   FROM jsonb_array_elements(public.get_telegram_post_ad_advertiser_dashboard(
+     '00000000-0000-0000-0000-000000009501', 99501
+   )) campaign
+   WHERE campaign->>'task_id' =
+     (SELECT value->>'task_id' FROM telegram_post_ad_test_state
+      WHERE key = 'advertiser_dashboard_controls')),
+  'dashboard preserves deleted campaign history and includes funding in its funded total'
 );
 
 SELECT * FROM finish();

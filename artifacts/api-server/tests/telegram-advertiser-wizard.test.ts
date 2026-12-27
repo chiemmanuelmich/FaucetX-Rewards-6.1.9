@@ -214,13 +214,51 @@ test("Post Ad financial totals combine reward and platform ledger entries once",
   const dashboard = telegramPostAdCampaignDashboard(postAdDashboardCampaign, {
     pause: "pm:task-1:p:key",
     resume: "pm:task-1:r:key",
+    edit: "pm:task-1:em:key",
+    fund: "pm:task-1:f0:key",
+    delete: "pm:task-1:d0:key",
   }, new Date("2026-12-27T00:00:00.000Z"));
   assert.match(dashboard.text, /Total expenditure:<\/b> \$2\.5000 USD/);
   assert.match(dashboard.text, /Today's expenditure \(UTC\):<\/b> \$0\.5000 USD/);
-  assert.deepEqual(dashboard.replyMarkup?.inline_keyboard[0]?.[0], {
-    text: "⏸ Pause",
-    callback_data: "pm:task-1:p:key",
-  });
+  assert.deepEqual(
+    dashboard.replyMarkup?.inline_keyboard[0]?.map((button) => button.text),
+    ["⏸ Pause", "✏️ Edit", "💰 Fund", "🗑 Delete"],
+  );
+});
+
+test("Post Ad dashboard only exposes management actions supported by each state", () => {
+  const callbacks = {
+    pause: "pause",
+    resume: "resume",
+    edit: "edit",
+    fund: "fund",
+    delete: "delete",
+  };
+  const actions = (status: string, expiresAt = "2027-01-15T00:00:00.000Z") =>
+    telegramPostAdCampaignDashboard({
+      ...postAdDashboardCampaign,
+      campaign_status: status,
+      task_status: status,
+      expires_at: expiresAt,
+    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup?.inline_keyboard[0]
+      ?.map((button) => button.text) ?? [];
+
+  assert.deepEqual(actions("pending_approval"), ["✏️ Edit", "🗑 Delete"]);
+  assert.deepEqual(actions("paused"), ["▶️ Resume", "✏️ Edit", "💰 Fund", "🗑 Delete"]);
+  assert.deepEqual(actions("rejected"), ["🗑 Delete"]);
+  assert.deepEqual(actions("completed"), []);
+  assert.deepEqual(actions("active", "2026-12-26T23:59:59.000Z"), ["🗑 Delete"]);
+  assert.equal(telegramPostAdCampaignStatus(
+    "completed", "completed", "2027-01-15T00:00:00.000Z",
+    new Date("2026-12-27T00:00:00.000Z"), 0, 0, true,
+  ), "Deleted");
+  assert.deepEqual(
+    telegramPostAdCampaignDashboard({
+      ...postAdDashboardCampaign,
+      is_deleted: true,
+    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup,
+    undefined,
+  );
 });
 
 test("Post Ad dashboard labels all supported statuses and expiry", () => {
