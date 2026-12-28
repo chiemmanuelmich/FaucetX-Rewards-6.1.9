@@ -13,6 +13,7 @@ import {
 } from "../lib/faucetpay.js";
 import { telegramInitDataMatchesUser } from "../lib/telegram-web-app-auth.js";
 import { logger } from "../lib/logger.js";
+import { processTelegramCryptoDepositNotifications } from "../lib/telegram-crypto-deposit-notifications.js";
 
 const router = Router();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -55,6 +56,17 @@ async function authenticateTelegramMiniApp(req: Request): Promise<{ userId: stri
 function objectResult(value: unknown): JsonRecord {
   if (!isRecord(value)) throw new Error("FaucetPay operation returned an invalid response");
   return value;
+}
+
+async function drainTelegramDepositNotifications(): Promise<void> {
+  try {
+    await processTelegramCryptoDepositNotifications();
+  } catch (error) {
+    logger.error(
+      { error: error instanceof Error ? error.message : "Unknown notification error" },
+      "FaucetPay payment notification processing failed",
+    );
+  }
 }
 
 function miniAppPageUrl(configuredUrl: unknown, depositId: string): string {
@@ -418,6 +430,7 @@ router.post("/advertiser/faucetpay-ipn", async (req: Request, res: Response) => 
       res.status(409).json({ error: "FaucetPay payment could not be matched to the pending deposit" });
       return;
     }
+    await drainTelegramDepositNotifications();
     res.status(200).type("text/plain").send("OK");
   } catch (error) {
     routeError(res, error);

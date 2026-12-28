@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { notificationMessage } from "../src/lib/telegram-deposit-notification-message.ts";
 import {
   parseTelegramFaucetPayDepositAmount,
   telegramFaucetPayAmountPrompt,
@@ -9,6 +11,23 @@ import {
   telegramFaucetPayPendingKeyboard,
   telegramFaucetPayPendingMessage,
 } from "../src/lib/telegram-faucetpay-deposit.ts";
+
+const faucetPayMigration = await readFile(
+  new URL("../../../supabase/migrations/20261220132000_faucetpay_advertising_deposits.sql", import.meta.url),
+  "utf8",
+);
+const depositNotificationMigration = await readFile(
+  new URL("../../../supabase/migrations/20261215100000_telegram_crypto_deposit_checkout.sql", import.meta.url),
+  "utf8",
+);
+const faucetPayRoute = await readFile(
+  new URL("../src/routes/telegram-faucetpay-deposit.ts", import.meta.url),
+  "utf8",
+);
+const depositNotificationWorker = await readFile(
+  new URL("../src/lib/telegram-crypto-deposit-notifications.ts", import.meta.url),
+  "utf8",
+);
 
 test("FaucetPay amount input enforces configured limits and two-decimal precision", () => {
   assert.equal(parseTelegramFaucetPayDepositAmount("1", 1, 100), 1);
@@ -40,4 +59,49 @@ test("FaucetPay bot prompts and recovery buttons preserve the deposit reference"
   assert.match(telegramFaucetPayPendingMessage(5, "583104729"), /late payment will still be reconciled/);
   assert.throws(() => telegramFaucetPayDepositPageUrl(appUrl, "not-a-uuid"));
   assert.throws(() => telegramFaucetPayDepositMessage(5, "1234"));
+});
+
+test("FaucetPay success notification contains the settled amount, numeric reference, and verified transaction ID", () => {
+  const internalOrderId = "16d52e4b-431f-421b-9a4c-a2e4ad55bd04";
+  const message = notificationMessage({
+    payment_provider: "faucetpay",
+    amount_usd: 25.5,
+    numeric_reference: "583104729",
+    transaction_id: "fp-tx-<verified>&1",
+  }, internalOrderId);
+
+  assert.match(message, /Payment Successful!/);
+  assert.match(message, /Amount: \$25\.50 USD/);
+  assert.match(message, /Deposit Reference: <code>583104729<\/code>/);
+  assert.match(message, /FaucetPay Transaction ID: <code>fp-tx-&lt;verified&gt;&amp;1<\/code>/);
+  assert.doesNotMatch(message, new RegExp(internalOrderId));
+  assert.doesNotMatch(message, /token|verification/i);
+  assert.throws(() => notificationMessage({
+    payment_provider: "faucetpay",
+    amount_usd: 25.5,
+    numeric_reference: "583104729",
+  }, internalOrderId), /payment details are invalid/);
+});
+
+test("FaucetPay settlement uses the per-deposit outbox and sends only after successful settlement", () => {
+  assert.match(
+    depositNotificationMigration,
+    /CREATE TABLE IF NOT EXISTS private\.telegram_crypto_deposit_notification_outbox[\s\S]*deposit_id uuid NOT NULL UNIQUE/,
+  );
+  assert.match(
+    faucetPayMigration,
+    /INSERT INTO private\.telegram_crypto_deposit_notification_outbox\([\s\S]*ON CONFLICT \(deposit_id\) DO NOTHING/,
+  );
+  assert.match(depositNotificationMigration, /status = 'delivered'[\s\S]*attempts >= 10[\s\S]*dead_letter/);
+
+  const ipnRoute = faucetPayRoute.slice(
+    faucetPayRoute.indexOf('router.post("/advertiser/faucetpay-ipn"'),
+  );
+  const settlementSuccess = ipnRoute.indexOf('if (result["success"] !== true)');
+  const drain = ipnRoute.indexOf("await drainTelegramDepositNotifications()", settlementSuccess);
+  const response = ipnRoute.indexOf('res.status(200).type("text/plain").send("OK")', drain);
+  assert.ok(settlementSuccess >= 0 && drain > settlementSuccess && response > drain);
+  assert.match(faucetPayRoute, /FaucetPay payment notification processing failed/);
+  assert.match(depositNotificationWorker, /\.eq\("payment_method", "faucetpay"\)[\s\S]*\.eq\("status", "confirmed"\)/);
+  assert.match(depositNotificationWorker, /queued for retry/);
 });

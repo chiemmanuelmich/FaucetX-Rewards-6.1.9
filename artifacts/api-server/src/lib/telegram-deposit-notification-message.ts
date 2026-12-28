@@ -51,10 +51,20 @@ export function notificationMessage(
       "Thank you for using FaucetX Rewards!";
   }
   if (payload["payment_provider"] === "faucetpay") {
-    return "✅ <b>We've received your FaucetPay deposit!</b>\n\n" +
-      `💰 $${amount.toFixed(2)} USD has been credited to your Advertising Balance.\n\n` +
-      `🔖 Deposit Reference: <code>${escapeHtml(reference)}</code>\n\n` +
-      "You can now use this balance to create your advertising campaigns.";
+    const transactionId = typeof payload["transaction_id"] === "string"
+      ? payload["transaction_id"].trim()
+      : "";
+    if (!/^\d{8,10}$/.test(reference) || !transactionId || transactionId.length > 128) {
+      throw new Error("FaucetPay notification payment details are invalid");
+    }
+    return "✅ <b>Payment Successful!</b>\n\n" +
+      "Your FaucetPay deposit has been successfully verified and credited to your FaucetX Advertising Balance.\n\n" +
+      "<b>Deposit Details</b>\n" +
+      `- Amount: $${amount.toFixed(2)} USD\n` +
+      `- Deposit Reference: <code>${escapeHtml(reference)}</code>\n` +
+      `- FaucetPay Transaction ID: <code>${escapeHtml(transactionId)}</code>\n\n` +
+      "<b>Status:</b> Successfully credited ✅\n\n" +
+      "Thank you for using FaucetX Rewards!";
   }
   if (payload["payment_provider"] === "telegram_stars") {
     const starsAmount = Number(payload["stars_amount"]);

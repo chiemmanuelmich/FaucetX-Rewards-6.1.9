@@ -1,6 +1,7 @@
 import { getAdminClient } from "./supabaseAdmin.js";
 import { sendTelegramCampaignMessage } from "./telegram-bot.js";
 import { notificationMessage } from "./telegram-deposit-notification-message.js";
+import { logger } from "./logger.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -36,15 +37,40 @@ export async function processTelegramCryptoDepositNotifications(): Promise<{
 
     let deliveryError: string | null = null;
     try {
+      let payload = raw.payload;
+      if (payload["payment_provider"] === "faucetpay") {
+        const { data: deposit, error: depositError } = await admin
+          .from("advertiser_deposits")
+          .select("amount_usd,numeric_order_reference,faucetpay_transaction_id,status,payment_method")
+          .eq("id", raw.deposit_id)
+          .eq("payment_method", "faucetpay")
+          .eq("status", "confirmed")
+          .maybeSingle();
+        if (depositError || !deposit) {
+          throw new Error("Settled FaucetPay deposit details are unavailable");
+        }
+        payload = {
+          ...payload,
+          amount_usd: Number(deposit.amount_usd),
+          numeric_reference: deposit.numeric_order_reference,
+          transaction_id: deposit.faucetpay_transaction_id,
+        };
+      }
       await sendTelegramCampaignMessage(
         raw.telegram_id,
-        notificationMessage(raw.payload, raw.deposit_id),
+        notificationMessage(payload, raw.deposit_id),
       );
     } catch (error) {
       deliveryError = error instanceof Error ? error.message.slice(0, 1000) : "Telegram delivery failed";
     }
 
     const sent = deliveryError === null;
+    if (deliveryError !== null) {
+      logger.error(
+        { notification_id: raw.notification_id, attempts: raw.attempts, error: deliveryError },
+        "Telegram deposit notification delivery failed; queued for retry",
+      );
+    }
     const { error: completionError } = await admin.rpc(
       "complete_telegram_crypto_deposit_notification",
       {
