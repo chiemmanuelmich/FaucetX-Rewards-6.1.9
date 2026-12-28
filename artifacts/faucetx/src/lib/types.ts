@@ -843,6 +843,7 @@ export type AppView =
   | 'tasks'
   | 'earn-tasks'
   | 'view-post'
+  | 'surf-ad'
   | 'surveys'
   | 'games'
   | 'offerwalls'

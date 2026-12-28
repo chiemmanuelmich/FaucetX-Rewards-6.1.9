@@ -57,6 +57,7 @@ export function telegramBotAdminMenu() {
       keyboard: [
         ["🧪 Test Channel Campaign", "🧪 Test Group Campaign"],
         ["🧪 Test Bot Campaign", "🧪 Test Post Ad"],
+        ["🛠 Surf Ads Admin"],
         ["🏠 Home"],
       ],
       resize_keyboard: true as const,
@@ -72,7 +73,7 @@ export const telegramBotUserReplyKeyboard = {
 };
 
 export const telegramBotEarningReplyKeyboard = {
-  keyboard: [["📢 Join chats"], ["🤖 Message Bot"], ["📃 View Post"], ["🏠 Home"]],
+  keyboard: [["📢 Join chats"], ["🤖 Message Bot"], ["📃 View Post"], ["🌐 Surf Websites"], ["🏠 Home"]],
   resize_keyboard: true as const,
   is_persistent: true as const,
 };

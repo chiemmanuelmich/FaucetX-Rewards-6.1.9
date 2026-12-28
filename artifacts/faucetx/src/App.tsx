@@ -31,6 +31,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { CryptoDepositScreen } from './screens/CryptoDepositScreen';
 import { FaucetPayDepositScreen } from './screens/FaucetPayDepositScreen';
 import { TelegramStarsDepositScreen } from './screens/TelegramStarsDepositScreen';
+import { SurfAdViewerScreen } from './screens/SurfAdViewerScreen';
 
 const TonConnectDepositScreen = lazy(() =>
   import('./screens/TonConnectDepositScreen').then(({ TonConnectDepositScreen }) => ({
@@ -44,6 +45,7 @@ function AppContent() {
     const requestedView = new URLSearchParams(window.location.search).get('view');
     if (requestedView === 'post-ad') return 'advertiser';
     if (requestedView === 'view-post') return 'view-post';
+    if (requestedView === 'surf-ad') return 'surf-ad';
     return 'home';
   });
 
@@ -168,6 +170,10 @@ function AppContent() {
         </Suspense>
       </AppErrorBoundary>
     );
+  }
+
+  if (view === 'surf-ad') {
+    return <SurfAdViewerScreen />;
   }
 
   if (!profile) {

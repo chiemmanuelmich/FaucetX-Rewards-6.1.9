@@ -115,6 +115,10 @@ import {
   logTelegramPostAdFailure,
   telegramPostAdUnexpectedFailureMessage,
 } from "../lib/telegram-post-ad-wizard.js";
+import {
+  handleTelegramSurfAdCallback,
+  handleTelegramSurfAdMessage,
+} from "../lib/telegram-surf-ad-bot.js";
 
 const router = Router();
 const supabaseUrl = process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"];
@@ -2206,6 +2210,10 @@ router.post("/telegram/webhook", async (req, res) => {
         res.json({ ok: true });
         return;
       }
+      if (await handleTelegramSurfAdCallback(callback)) {
+        res.json({ ok: true });
+        return;
+      }
       if (await handleTelegramTaskCallback(callback)) {
         res.json({ ok: true });
         return;
@@ -2335,6 +2343,10 @@ router.post("/telegram/webhook", async (req, res) => {
       return;
     }
     if (await handleTelegramPostAdWizardMessage(message, message.from!.id)) {
+      res.json({ ok: true });
+      return;
+    }
+    if (await handleTelegramSurfAdMessage(message)) {
       res.json({ ok: true });
       return;
     }

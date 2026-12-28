@@ -134,7 +134,18 @@ export function telegramAdvertiserMenu(
         [[BACK_TO_NEW_AD_BUTTON], [HOME_BUTTON]],
       );
     case "💻 New Surf Ad":
-      return comingSoon("Surf");
+      return menu(
+        "<b>💻 New Surf Ad</b>\n\n" +
+          "<i>Create a website campaign through this Telegram conversation. Choose Iframe or New Tab, configure the reward and targeting, then submit it for administrator approval.</i>\n\n" +
+          "Pending campaigns are not shown to earners.",
+        [[BACK_TO_NEW_AD_BUTTON], [HOME_BUTTON]],
+      );
+    case "🖥️ My Surf Ads":
+      return menu(
+        "<b>🖥️ My Surf Ads</b>\n\n" +
+          "<i>View campaign status, completions, remaining budget, and available management actions here in Telegram.</i>",
+        [[HOME_BUTTON]],
+      );
     case "🎥 New Video Ad":
       return comingSoon("Video");
     case "👨‍💻 New Micro Ad":
