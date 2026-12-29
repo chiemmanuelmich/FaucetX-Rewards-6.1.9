@@ -10,6 +10,11 @@ import {
   nextSurfAdWizardStep,
   SURF_AD_WIZARD_STEPS,
 } from "../src/lib/telegram-surf-ad-wizard-steps.ts";
+import {
+  surfAdTaskKeyboard,
+  surfAdViewerUrl,
+  surfTaskSuccessText,
+} from "../src/lib/telegram-surf-ad-task.ts";
 
 test("Surf Ad wizard transitions preserve the canonical sequence and geography choices", () => {
   assert.deepEqual(SURF_AD_WIZARD_STEPS, [
@@ -50,4 +55,37 @@ test("Surf Ad wizard step mismatch is reported clearly", () => {
     surfAdUserError(new Error("Surf Ad save_telegram_surf_ad_wizard failed: Service authentication or Surf Ad wizard data is invalid")),
     /workflow is out of sync/,
   );
+});
+
+test("Surf task cards contain exactly Visit, Skip and Report", () => {
+  const sessionId = "00000000-0000-4000-8000-000000000001";
+  const keyboard = surfAdTaskKeyboard(
+    sessionId,
+    "123456789",
+    "iframe",
+    "https://faucetx-reward-618.vercel.app/surfads/123456789#token=abc",
+  );
+  assert.deepEqual(keyboard.inline_keyboard, [
+    [{ text: "🌐 Visit Website", web_app: { url: "https://faucetx-reward-618.vercel.app/surfads/123456789#token=abc" } }],
+    [
+      { text: "⏭ Skip", callback_data: `sfe:skip:${sessionId}` },
+      { text: "🚩 Report", callback_data: `sfe:report:${sessionId}` },
+    ],
+  ]);
+});
+
+test("Surf public route preserves nine-digit IDs and visit fragments", () => {
+  const token = "a".repeat(64);
+  const iframe = surfAdViewerUrl("https://faucetx-reward-618.vercel.app", "123456789", "iframe", token);
+  const newTab = surfAdViewerUrl("https://faucetx-reward-618.vercel.app", "123456789", "new_tab", token);
+  assert.equal(iframe, `https://faucetx-reward-618.vercel.app/surfads/123456789#token=${token}`);
+  assert.equal(newTab, `https://faucetx-reward-618.vercel.app/surfads/123456789?mode=new_tab#token=${token}`);
+  assert.throws(() => surfAdViewerUrl("https://faucetx-reward-618.vercel.app", "123", "iframe", token));
+});
+
+test("Successful Surf task message has no inline keyboard and includes the reward", () => {
+  const text = surfTaskSuccessText(0.1234);
+  assert.match(text, /✅ <b>Surf Task Successful!<\/b>/);
+  assert.match(text, /Reward: \+0\.1234 FCX/);
+  assert.doesNotMatch(text, /inline_keyboard|Visit Website|Skip|Report/);
 });

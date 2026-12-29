@@ -94,6 +94,7 @@ DECLARE
   v_version integer;
   v_step text;
   v_draft jsonb;
+  v_public_campaign_id text;
 BEGIN
   v_wizard := public.start_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009981', 99881
@@ -171,6 +172,11 @@ BEGIN
   IF (SELECT status FROM public.sponsored_tasks WHERE id = v_task_id)
        <> 'pending_approval' THEN
     RAISE EXCEPTION 'New Surf Ad is not pending approval';
+  END IF;
+  SELECT public_campaign_id INTO v_public_campaign_id
+  FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id;
+  IF v_public_campaign_id !~ '^[0-9]{9}$' THEN
+    RAISE EXCEPTION 'Surf Ad public campaign ID is not exactly nine digits';
   END IF;
   IF (SELECT wallet_balance FROM public.advertisers
       WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.8 THEN
@@ -305,6 +311,28 @@ BEGIN
     RAISE EXCEPTION 'Approved Surf Ad was not discoverable in its saved mode: %', v_result;
   END IF;
   v_session_id := (v_result->>'session_id')::uuid;
+  IF (SELECT public_campaign_id FROM public.telegram_surf_ad_visit_sessions WHERE id = v_session_id)
+       <> v_public_campaign_id THEN
+    RAISE EXCEPTION 'Surf Ad visit was not bound to its public campaign ID';
+  END IF;
+
+  INSERT INTO public.telegram_surf_ad_reports(
+    task_id, public_campaign_id, profile_id, telegram_user_id, reason
+  ) VALUES (
+    v_task_id, v_public_campaign_id,
+    '00000000-0000-0000-0000-000000009981', 99881, 'broken_website'
+  );
+  BEGIN
+    INSERT INTO public.telegram_surf_ad_reports(
+      task_id, public_campaign_id, profile_id, telegram_user_id, reason
+    ) VALUES (
+      v_task_id, v_public_campaign_id,
+      '00000000-0000-0000-0000-000000009981', 99881, 'misleading_content'
+    );
+    RAISE EXCEPTION 'Duplicate active Surf Ad report unexpectedly accepted';
+  EXCEPTION WHEN unique_violation THEN
+    NULL;
+  END;
 
   v_result := public.start_telegram_surf_ad_visit(v_token_hash, 'iframe');
   IF v_result->>'success' <> 'true' THEN

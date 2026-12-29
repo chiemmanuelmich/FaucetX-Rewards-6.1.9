@@ -10,7 +10,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:daily-missions": "node --experimental-strip-types --test tests/daily-missions-view.test.ts tests/monetag-popup.test.ts",
     "test:ton-connect-ui": "node --experimental-strip-types --test tests/ton-connect-deposit-screen.test.ts tests/ton-wallet-address.test.ts",
-    "test:post-ads": "node --experimental-strip-types --test tests/post-ads.test.ts"
+    "test:post-ads": "node --experimental-strip-types --test tests/post-ads.test.ts",
+    "test:surf-ads": "node --experimental-strip-types --test tests/surf-ad-viewer.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",

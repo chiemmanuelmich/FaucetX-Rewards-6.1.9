@@ -32,6 +32,7 @@ import { CryptoDepositScreen } from './screens/CryptoDepositScreen';
 import { FaucetPayDepositScreen } from './screens/FaucetPayDepositScreen';
 import { TelegramStarsDepositScreen } from './screens/TelegramStarsDepositScreen';
 import { SurfAdViewerScreen } from './screens/SurfAdViewerScreen';
+import { surfAdPublicCampaignId } from './lib/surf-ad-route';
 
 const TonConnectDepositScreen = lazy(() =>
   import('./screens/TonConnectDepositScreen').then(({ TonConnectDepositScreen }) => ({
@@ -172,10 +173,6 @@ function AppContent() {
     );
   }
 
-  if (view === 'surf-ad') {
-    return <SurfAdViewerScreen />;
-  }
-
   if (!profile) {
     const headline = authError
       ? 'Unable to start FaucetX'
@@ -274,6 +271,11 @@ export default function App() {
   useEffect(() => {
     console.info('[FaucetX] React app committed to the DOM.');
   }, []);
+
+  const publicCampaignId = surfAdPublicCampaignId(window.location.pathname);
+  if (publicCampaignId !== null) {
+    return <SurfAdViewerScreen publicCampaignId={publicCampaignId} />;
+  }
 
   return (
     <AuthProvider>

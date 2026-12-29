@@ -14,6 +14,11 @@ import {
   previousSurfAdWizardStep as previousStep,
   SURF_AD_WIZARD_STEPS as WIZARD_STEPS,
 } from "./telegram-surf-ad-wizard-steps.js";
+import {
+  surfAdTaskKeyboard,
+  surfAdViewerUrl,
+  surfTaskSuccessText,
+} from "./telegram-surf-ad-task.js";
 
 type JsonRecord = Record<string, unknown>;
 type SurfMessage = {
@@ -41,7 +46,7 @@ type Wizard = {
 };
 type SurfTask = {
   session_id: string;
-  task_id: string;
+  public_campaign_id: string;
   title: string;
   description: string | null;
   reward_fcx: number;
@@ -60,6 +65,7 @@ const NAVIGATION = new Set([
   "🔙 Back to New Ad", "🔙 Back to New Chats Ad",
 ]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SURF_AD_APP_URL = "https://faucetx-reward-618.vercel.app";
 
 function isRecord(value: unknown): value is JsonRecord {
   if (typeof value === "string") {
@@ -714,7 +720,7 @@ function parseSurfTask(value: unknown): SurfTask | null {
   const row = record(value);
   if (
     typeof row.session_id !== "string" || !UUID.test(row.session_id) ||
-    typeof row.task_id !== "string" || !UUID.test(row.task_id) ||
+    typeof row.public_campaign_id !== "string" || !/^\d{9}$/.test(row.public_campaign_id) ||
     typeof row.title !== "string" ||
     (row.description !== null && typeof row.description !== "string") ||
     typeof row.reward_fcx !== "number" || !Number.isFinite(row.reward_fcx) ||
@@ -725,26 +731,23 @@ function parseSurfTask(value: unknown): SurfTask | null {
   return row as unknown as SurfTask;
 }
 
-async function apiRedirectUrl(token: string): Promise<string> {
-  const base = process.env["PUBLIC_API_URL"];
-  if (!base) throw new Error("PUBLIC_API_URL must be configured for Surf Ad redirects.");
-  const url = new URL("/api/surf-ad/redirect", base);
-  if (url.protocol !== "https:") throw new Error("Surf Ad redirect endpoint must use HTTPS.");
-  url.searchParams.set("token", token);
-  return url.toString();
-}
-
-async function miniAppViewerUrl(admin: ReturnType<typeof getAdminClient>, token: string): Promise<string> {
-  const { data, error } = await admin.from("platform_settings")
-    .select("telegram_mini_app_url").eq("id", 1).maybeSingle();
-  if (error || typeof data?.telegram_mini_app_url !== "string") {
-    throw new Error("FaucetX Mini App URL is not configured.");
-  }
-  const url = new URL(data.telegram_mini_app_url);
-  if (url.protocol !== "https:") throw new Error("FaucetX Mini App must use HTTPS.");
-  url.searchParams.set("view", "surf-ad");
-  url.hash = `token=${encodeURIComponent(token)}`;
-  return url.toString();
+async function sendSurfTaskCard(chatId: number, task: SurfTask, token: string): Promise<void> {
+  await sendTelegramMessage(
+    chatId,
+    `<b>🌐 ${escapeHtml(task.title)}</b>\n\n` +
+      `${escapeHtml(task.description || "Visit the website and return to Telegram when you finish viewing.")}\n\n` +
+      `<b>💰 Reward:</b> ${task.reward_fcx.toFixed(4)} FCX\n` +
+      `<b>⏱ Viewing time:</b> ${task.viewing_duration_seconds} seconds\n` +
+      `<b>🪟 Viewing mode:</b> ${task.viewing_mode === "iframe" ? "Iframe" : "New Tab"}`,
+    {
+      replyMarkup: surfAdTaskKeyboard(
+        task.session_id,
+        task.public_campaign_id,
+        task.viewing_mode,
+        surfAdViewerUrl(SURF_AD_APP_URL, task.public_campaign_id, task.viewing_mode, token),
+      ),
+    },
+  );
 }
 
 async function sendNextSurfTask(
@@ -770,29 +773,7 @@ async function sendNextSurfTask(
     );
     return;
   }
-  const openUrl = task.viewing_mode === "iframe"
-    ? await miniAppViewerUrl(linked.admin, token)
-    : await apiRedirectUrl(token);
-  await sendTelegramMessage(
-    chatId,
-    `<b>🌐 ${escapeHtml(task.title)}</b>\n\n${escapeHtml(task.description || "Visit the website and return here when you have finished.")}\n\n<b>Reward:</b> ${task.reward_fcx.toFixed(4)} FCX\n` +
-      `<b>Viewing mode:</b> ${task.viewing_mode === "iframe" ? "FaucetX Mini App viewer" : "External browser"}\n` +
-      `<b>Minimum time:</b> ${task.viewing_duration_seconds ? `${task.viewing_duration_seconds} seconds` : "No minimum"}\n\n` +
-      "<i>Elapsed time does not prove continuous human viewing. Rewards are granted only after server-side eligibility checks.</i>",
-    {
-      replyMarkup: {
-        inline_keyboard: [
-          task.viewing_mode === "iframe"
-            ? [{ text: "🌐 Open Website", web_app: { url: openUrl } }]
-            : [{ text: "🌐 Open Website", url: openUrl }],
-          [
-            { text: "✅ I've Finished", callback_data: `sfe:done:${task.session_id}` },
-            { text: "⏭ Skip", callback_data: `sfe:skip:${task.session_id}` },
-          ],
-        ],
-      },
-    },
-  );
+  await sendSurfTaskCard(chatId, task, token);
 }
 
 async function startSurfBrowse(telegramId: number, chatId: number): Promise<void> {
@@ -801,9 +782,22 @@ async function startSurfBrowse(telegramId: number, chatId: number): Promise<void
     await sendTelegramMessage(chatId, "Link your FaucetX Telegram account before browsing Surf Ads.");
     return;
   }
-  await rpc(linked, "restart_telegram_surf_ad_browse", {
-    p_profile_id: linked.profileId, p_telegram_user_id: telegramId,
+  const token = randomBytes(32).toString("hex");
+  const result = await rpc(linked, "resume_telegram_surf_ad_browse", {
+    p_profile_id: linked.profileId,
+    p_telegram_user_id: telegramId,
+    p_token_hash: createHash("sha256").update(token).digest("hex"),
   });
+  if (result.has_current === true && result.active === true) {
+    await sendTelegramMessage(chatId, "Your Surf Website visit is already active. Return to its viewer to continue; completion will be handled automatically.");
+    return;
+  }
+  if (result.has_current === true) {
+    const task = parseSurfTask(result);
+    if (!task) throw new Error("The active Surf Ad visit could not be resumed.");
+    await sendSurfTaskCard(chatId, task, token);
+    return;
+  }
   await sendNextSurfTask(linked, telegramId, chatId);
 }
 
@@ -817,26 +811,102 @@ async function surfEarningCallback(callback: SurfCallback, parts: string[]): Pro
     return;
   }
   if (action === "skip") {
-    await rpc(linked, "skip_telegram_surf_ad_visit", {
+    const result = await rpc(linked, "skip_telegram_surf_ad_visit", {
       p_profile_id: linked.profileId,
       p_telegram_user_id: callback.from.id,
       p_session_id: sessionId,
     });
+    if (result.duplicate === true) return;
     await sendNextSurfTask(linked, callback.from.id, callback.message.chat.id);
     return;
   }
-  if (action === "done") {
-    const result = await rpc(linked, "complete_telegram_surf_ad_visit", {
-      p_profile_id: linked.profileId,
-      p_telegram_user_id: callback.from.id,
-      p_session_id: sessionId,
+  if (action === "report") {
+    await sendTelegramMessage(callback.message.chat.id, "Choose a reason for reporting this Surf Ad:", {
+      replyMarkup: { inline_keyboard: [
+        [{ text: "🚫 Broken Website", callback_data: `sfr:${sessionId}:broken_website` }],
+        [{ text: "⚠️ Misleading Content", callback_data: `sfr:${sessionId}:misleading_content` }],
+        [{ text: "🦠 Suspicious or Malicious Website", callback_data: `sfr:${sessionId}:suspicious_or_malicious` }],
+        [{ text: "🔞 Inappropriate Content", callback_data: `sfr:${sessionId}:inappropriate_content` }],
+        [{ text: "📝 Other", callback_data: `sfr:${sessionId}:other` }],
+      ] },
     });
+  }
+}
+
+async function submitSurfAdReport(callback: SurfCallback, parts: string[]): Promise<void> {
+  if (!callback.message) return;
+  const sessionId = parts[1] ?? "";
+  const reason = parts[2] ?? "";
+  if (!UUID.test(sessionId)) return;
+  const linked = await identityFor(callback.from.id);
+  if (!linked) return;
+  const result = await rpc(linked, "report_telegram_surf_ad_visit", {
+    p_profile_id: linked.profileId,
+    p_telegram_user_id: callback.from.id,
+    p_session_id: sessionId,
+    p_reason: reason,
+    p_description: null,
+  });
+  if (result.success !== true) return;
+  await sendTelegramMessage(callback.message.chat.id, "🚩 Report received. Thank you for helping keep Surf Websites safe.");
+  await sendNextSurfTask(linked, callback.from.id, callback.message.chat.id);
+}
+
+async function showSurfAdReports(telegramId: number, chatId: number): Promise<void> {
+  const linked = await identityFor(telegramId);
+  if (!linked) return;
+  const reports = await rpcArray(linked, "get_telegram_surf_ad_reports", {
+    p_telegram_user_id: telegramId,
+  });
+  if (!reports.length) {
+    await sendTelegramMessage(chatId, "No Surf Ad reports are awaiting review.");
+    return;
+  }
+  for (const item of reports) {
+    const report = record(item);
+    const reportId = typeof report.report_id === "string" ? report.report_id : "";
     await sendTelegramMessage(
-      callback.message.chat.id,
-      result.success === true
-        ? `✅ <b>Surf Ad completed</b>\n\n<b>Reward:</b> ${amount(result.reward_fcx, 4)} FCX has been added to your Earned balance.`
-        : "This Surf Ad could not be completed. It may have expired or the server-side minimum time has not elapsed.",
+      chatId,
+      `<b>🚩 Surf Ad report</b>\n\n` +
+        `<b>Campaign:</b> ${escapeHtml(report.public_campaign_id)}\n` +
+        `<b>Reason:</b> ${escapeHtml(report.reason)}\n` +
+        `<b>Description:</b> ${escapeHtml(report.description || "—")}\n` +
+        `<b>Status:</b> ${escapeHtml(report.status)}\n` +
+        `<b>Reported:</b> ${escapeHtml(report.created_at)}`,
+      UUID.test(reportId) ? {
+        replyMarkup: { inline_keyboard: [[
+          { text: "Review", callback_data: `sfa:rstatus:${reportId}:reviewing` },
+          { text: "Dismiss", callback_data: `sfa:rstatus:${reportId}:dismissed` },
+        ]] },
+      } : undefined,
     );
+  }
+}
+
+export async function notifySurfAdCompletion(
+  profileId: string,
+  telegramId: number,
+  visitSessionId: string,
+  rewardFcx: number,
+): Promise<void> {
+  const linked = await identityFor(telegramId);
+  if (!linked || linked.profileId !== profileId) return;
+  const successClaim = await rpc(linked, "claim_telegram_surf_ad_completion_notification", {
+    p_visit_session_id: visitSessionId,
+    p_kind: "success",
+  });
+  if (successClaim.claimed !== true) return;
+  const sent = await sendTelegramMessage(
+    telegramId,
+    surfTaskSuccessText(rewardFcx),
+  );
+  if (!sent) return;
+  const nextClaim = await rpc(linked, "claim_telegram_surf_ad_completion_notification", {
+    p_visit_session_id: visitSessionId,
+    p_kind: "next_task",
+  });
+  if (nextClaim.claimed === true) {
+    await sendNextSurfTask(linked, telegramId, telegramId);
   }
 }
 
@@ -927,6 +997,7 @@ async function showAdminMenu(telegramId: number, chatId: number): Promise<void> 
       replyMarkup: {
         inline_keyboard: [
           [{ text: "📥 Pending review", callback_data: "sfa:admin:queue" }],
+          [{ text: "🚩 Surf Ad reports", callback_data: "sfa:admin:reports" }],
           [{ text: "⚙️ Surf settings", callback_data: "sfa:admin:settings" }],
         ],
       },
@@ -1163,6 +1234,25 @@ async function adminCallback(callback: SurfCallback, parts: string[]): Promise<v
   const action = parts[1] ?? "";
   if (action === "home") return await showAdminMenu(callback.from.id, callback.message.chat.id);
   if (action === "queue") return await showReviewQueue(callback.from.id, callback.message.chat.id);
+  if (action === "reports") return await showSurfAdReports(callback.from.id, callback.message.chat.id);
+  if (action === "rstatus") {
+    const reportId = parts[2] ?? "";
+    const status = parts[3] ?? "";
+    if (!UUID.test(reportId) || !["reviewing", "dismissed"].includes(status)) return;
+    const result = await rpc(linked, "update_telegram_surf_ad_report_status", {
+      p_telegram_user_id: callback.from.id,
+      p_report_id: reportId,
+      p_status: status,
+    });
+    await sendTelegramMessage(
+      callback.message.chat.id,
+      result.success === true
+        ? `Surf Ad report marked ${status}.`
+        : "Surf Ad report status could not be updated.",
+    );
+    await showSurfAdReports(callback.from.id, callback.message.chat.id);
+    return;
+  }
   if (action === "settings") return await showAdminSettings(callback.from.id, callback.message.chat.id);
   if (action === "setting") return await createAdminSettingPrompt(
     callback.from.id, callback.message.chat.id, parts[2] ?? "",
@@ -1187,7 +1277,7 @@ async function adminCallback(callback: SurfCallback, parts: string[]): Promise<v
 
 export async function handleTelegramSurfAdCallback(callback: SurfCallback): Promise<boolean> {
   const data = callback.data ?? "";
-  if (!/^(?:sfw:|sfa:|sfe:|sfm:)/.test(data)) return false;
+  if (!/^(?:sfw:|sfa:|sfe:|sfr:|sfm:)/.test(data)) return false;
   const callbackMessage = callback.message;
   const chat = callbackMessage?.chat;
   if (!callbackMessage || !chat || chat.type !== "private" || chat.id !== callback.from.id) return true;
@@ -1198,6 +1288,8 @@ export async function handleTelegramSurfAdCallback(callback: SurfCallback): Prom
       await wizardCallback(callback, parts);
     } else if (data.startsWith("sfe:")) {
       await surfEarningCallback(callback, parts);
+    } else if (data.startsWith("sfr:")) {
+      await submitSurfAdReport(callback, parts);
     } else if (data.startsWith("sfm:")) {
       const linked = await identityFor(callback.from.id);
       const requestId = parts[1] ?? "";
@@ -1221,6 +1313,8 @@ export async function handleTelegramSurfAdCallback(callback: SurfCallback): Prom
       await showMyAds(callbackMessage.chat.id, callback.from.id, prompt.task_id as string);
     } else if (parts[1] === "admin") {
       await adminCallback(callback, parts.slice(1));
+    } else if (parts[1] === "rstatus") {
+      await adminCallback(callback, parts);
     } else if (parts[1] === "new") {
       await beginWizard(callback.from.id, callbackMessage.chat.id);
     } else {
