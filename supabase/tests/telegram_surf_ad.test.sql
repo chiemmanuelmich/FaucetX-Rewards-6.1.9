@@ -77,6 +77,22 @@ SELECT is(
   'Post Ad minimum remains unchanged'
 );
 
+CREATE OR REPLACE FUNCTION public.test_set_invalid_surf_ad_active_state(p_task_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  ALTER TABLE public.sponsored_tasks DISABLE TRIGGER telegram_surf_ad_task_activation_guard;
+  UPDATE public.sponsored_tasks SET status = 'active', starts_at = NULL WHERE id = p_task_id;
+  ALTER TABLE public.sponsored_tasks ENABLE TRIGGER telegram_surf_ad_task_activation_guard;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.test_set_invalid_surf_ad_active_state(uuid)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.test_set_invalid_surf_ad_active_state(uuid) TO service_role;
+
 SET LOCAL ROLE service_role;
 SET LOCAL request.jwt.claim.role = 'service_role';
 
@@ -183,6 +199,60 @@ BEGIN
     RAISE EXCEPTION 'Surf Ad budget was reserved before administrator approval';
   END IF;
 
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'US', repeat('b', 64)
+  );
+  IF v_result->>'success' <> 'false' THEN
+    RAISE EXCEPTION 'Pending Surf Ad was discoverable before approval';
+  END IF;
+
+  PERFORM public.test_set_invalid_surf_ad_active_state(v_task_id);
+  v_result := public.get_telegram_surf_ad_discovery_diagnostics(99882, NULL);
+  IF v_result::text NOT LIKE '%awaiting_approval%'
+     OR v_result::text NOT LIKE '%missing_start_time%'
+     OR v_result::text NOT LIKE '%missing_pricing_snapshot%'
+     OR v_result::text NOT LIKE '%missing_budget_reservation%' THEN
+    RAISE EXCEPTION 'Admin diagnostics omitted invalid Surf Ad reasons: %', v_result;
+  END IF;
+  v_result := public.restore_telegram_surf_ad_pending_approval(99882, v_public_campaign_id);
+  IF v_result->>'success' <> 'true' OR v_result->>'status' <> 'pending_approval'
+     OR v_result->>'balance_sufficient' <> 'true'
+     OR (SELECT wallet_balance FROM public.advertisers
+         WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.8
+     OR (SELECT count(*) FROM public.telegram_surf_ad_ledger WHERE task_id = v_task_id) <> 0 THEN
+    RAISE EXCEPTION 'Safe Surf Ad recovery changed financial state or failed: %', v_result;
+  END IF;
+  v_result := public.restore_telegram_surf_ad_pending_approval(99882, v_public_campaign_id);
+  IF v_result->>'duplicate' <> 'true' THEN
+    RAISE EXCEPTION 'Surf Ad recovery is not idempotent: %', v_result;
+  END IF;
+
+  BEGIN
+    UPDATE public.sponsored_tasks SET status = 'active', starts_at = now() WHERE id = v_task_id;
+    RAISE EXCEPTION 'Direct activation bypassed the Surf Ad approval guard';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'Direct activation bypassed the Surf Ad approval guard' THEN RAISE; END IF;
+    IF SQLERRM NOT LIKE '%Surf Ad task activation requires%' THEN RAISE; END IF;
+  END;
+
+  UPDATE public.advertisers SET wallet_balance = 0.1
+  WHERE user_id = '00000000-0000-0000-0000-000000009981';
+  BEGIN
+    PERFORM public.review_telegram_surf_ad(99882, v_task_id, 'approve', NULL);
+    RAISE EXCEPTION 'Surf Ad approval unexpectedly passed with insufficient balance';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'Surf Ad approval unexpectedly passed with insufficient balance' THEN RAISE; END IF;
+    IF SQLERRM NOT LIKE '%lacks Advertising Balance%' THEN RAISE; END IF;
+  END;
+  IF (SELECT status FROM public.sponsored_tasks WHERE id = v_task_id) <> 'pending_approval'
+     OR (SELECT status FROM public.campaigns WHERE id =
+       (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id)) <> 'draft'
+     OR (SELECT count(*) FROM public.telegram_surf_ad_ledger WHERE task_id = v_task_id) <> 0 THEN
+    RAISE EXCEPTION 'Failed Surf Ad approval did not roll back atomically';
+  END IF;
+  UPDATE public.advertisers SET wallet_balance = 0.8
+  WHERE user_id = '00000000-0000-0000-0000-000000009981';
+
   v_wizard := public.start_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009984', 99884
   );
@@ -279,8 +349,39 @@ BEGIN
       WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.65 THEN
     RAISE EXCEPTION 'Surf Ad budget was not reserved at approval';
   END IF;
-  IF (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 1 THEN
+  IF (SELECT status FROM public.campaigns WHERE id =
+      (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id)) <> 'active'
+     OR (SELECT starts_at FROM public.sponsored_tasks WHERE id = v_task_id) IS NULL
+     OR (SELECT starts_at FROM public.campaigns WHERE id =
+       (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id)) IS NULL
+     OR (SELECT pricing_snapshot IS NULL FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id)
+     OR (SELECT count(*) FROM public.telegram_surf_ad_ledger
+         WHERE task_id = v_task_id AND entry_type = 'reservation') <> 1
+     OR (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 1
+     OR (SELECT target_count FROM public.sponsored_tasks WHERE id = v_task_id) <> 1 THEN
     RAISE EXCEPTION 'Initial Surf Ad capacity did not reflect the reserved budget';
+  END IF;
+
+  v_result := public.review_telegram_surf_ad(99882, v_task_id, 'approve', NULL);
+  IF v_result->>'duplicate' <> 'true'
+     OR (SELECT wallet_balance FROM public.advertisers
+         WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.65
+     OR (SELECT count(*) FROM public.telegram_surf_ad_ledger
+         WHERE task_id = v_task_id AND entry_type = 'reservation') <> 1 THEN
+    RAISE EXCEPTION 'Duplicate Surf Ad approval changed funding or ledger state';
+  END IF;
+  PERFORM public.manage_telegram_surf_ad(
+    '00000000-0000-0000-0000-000000009981', 99881, v_task_id,
+    'pause', NULL, NULL, NULL
+  );
+  PERFORM public.manage_telegram_surf_ad(
+    '00000000-0000-0000-0000-000000009981', 99881, v_task_id,
+    'resume', NULL, NULL, NULL
+  );
+  IF (SELECT status FROM public.sponsored_tasks WHERE id = v_task_id) <> 'active'
+     OR (SELECT status FROM public.campaigns WHERE id =
+       (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id)) <> 'active' THEN
+    RAISE EXCEPTION 'Funded Surf Ad could not safely resume';
   END IF;
 
   v_result := public.manage_telegram_surf_ad(
@@ -301,6 +402,13 @@ BEGIN
   IF v_result->>'success' <> 'true'
      OR (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 4 THEN
     RAISE EXCEPTION 'Surf Ad funding exceeded the advertiser completion limit';
+  END IF;
+
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'CA', repeat('c', 64)
+  );
+  IF v_result->>'success' <> 'false' THEN
+    RAISE EXCEPTION 'Specific-country Surf Ad ignored geography targeting';
   END IF;
 
   v_result := public.telegram_surf_ad_next(
@@ -338,6 +446,10 @@ BEGIN
   IF v_result->>'success' <> 'true' THEN
     RAISE EXCEPTION 'Authorized Surf Ad viewer session did not start: %', v_result;
   END IF;
+  v_result := public.heartbeat_telegram_surf_ad_visit(v_public_campaign_id, v_token_hash);
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Authorized Surf Ad heartbeat did not update the visit: %', v_result;
+  END IF;
   BEGIN
     PERFORM public.complete_telegram_surf_ad_visit(
       '00000000-0000-0000-0000-000000009981', 99881, v_session_id
@@ -352,8 +464,8 @@ BEGIN
   UPDATE public.telegram_surf_ad_visit_sessions
   SET started_at = now() - interval '2 seconds'
   WHERE id = v_session_id;
-  v_result := public.complete_telegram_surf_ad_visit(
-    '00000000-0000-0000-0000-000000009981', 99881, v_session_id
+  v_result := public.complete_telegram_surf_ad_visit_by_public_id(
+    v_public_campaign_id, v_token_hash
   );
   IF v_result->>'success' <> 'true' THEN
     RAISE EXCEPTION 'Eligible Surf Ad completion failed: %', v_result;
@@ -365,13 +477,19 @@ BEGIN
     RAISE EXCEPTION 'Surf Ad reward was not credited exactly once';
   END IF;
 
-  v_result := public.complete_telegram_surf_ad_visit(
-    '00000000-0000-0000-0000-000000009981', 99881, v_session_id
+  v_result := public.complete_telegram_surf_ad_visit_by_public_id(
+    v_public_campaign_id, v_token_hash
   );
   IF v_result->>'duplicate' <> 'true'
      OR (SELECT earned_balance FROM public.profiles
          WHERE id = '00000000-0000-0000-0000-000000009981') <> v_reward THEN
     RAISE EXCEPTION 'Duplicate Surf Ad completion credited another reward';
+  END IF;
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'US', repeat('d', 64)
+  );
+  IF v_result->>'success' <> 'false' THEN
+    RAISE EXCEPTION 'Completed Surf Ad was rediscovered for the same user';
   END IF;
 
   v_result := public.manage_telegram_surf_ad(

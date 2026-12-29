@@ -997,6 +997,7 @@ async function showAdminMenu(telegramId: number, chatId: number): Promise<void> 
       replyMarkup: {
         inline_keyboard: [
           [{ text: "📥 Pending review", callback_data: "sfa:admin:queue" }],
+          [{ text: "🔎 Discovery diagnostics", callback_data: "sfa:admin:diagnostics" }],
           [{ text: "🚩 Surf Ad reports", callback_data: "sfa:admin:reports" }],
           [{ text: "⚙️ Surf settings", callback_data: "sfa:admin:settings" }],
         ],
@@ -1036,6 +1037,42 @@ async function showReviewQueue(telegramId: number, chatId: number): Promise<void
           ]],
         },
       },
+    );
+  }
+}
+
+async function showSurfAdDiscoveryDiagnostics(telegramId: number, chatId: number): Promise<void> {
+  const linked = await identityFor(telegramId);
+  if (!linked) return;
+  const entries = await rpcArray(linked, "get_telegram_surf_ad_discovery_diagnostics", {
+    p_telegram_user_id: telegramId,
+    p_country_code: null,
+  });
+  if (!entries.length) {
+    await sendTelegramMessage(chatId, "No Surf Ad discovery eligibility failures were found.");
+    return;
+  }
+  for (const item of entries) {
+    const entry = record(item);
+    const publicId = typeof entry.public_campaign_id === "string" ? entry.public_campaign_id : "";
+    const reasons = Array.isArray(entry.reasons) ? entry.reasons.map(String) : [];
+    const recoverable = /^\d{9}$/.test(publicId) && entry.task_status === "active" &&
+      entry.campaign_status === "draft" && reasons.includes("missing_pricing_snapshot") &&
+      reasons.includes("missing_budget_reservation");
+    await sendTelegramMessage(
+      chatId,
+      `<b>🔎 Surf Ad discovery</b>\n\n` +
+        `<b>Campaign:</b> ${escapeHtml(publicId)}\n` +
+        `<b>Title:</b> ${escapeHtml(entry.title)}\n` +
+        `<b>Task:</b> ${escapeHtml(entry.task_status)}\n` +
+        `<b>Campaign state:</b> ${escapeHtml(entry.campaign_status)}\n` +
+        `<b>Reasons:</b> ${escapeHtml(reasons.join(", ") || "none")}`,
+      recoverable ? {
+        replyMarkup: { inline_keyboard: [[{
+          text: "Restore to pending review",
+          callback_data: `sfa:admin:recover:${publicId}`,
+        }]] },
+      } : undefined,
     );
   }
 }
@@ -1234,6 +1271,25 @@ async function adminCallback(callback: SurfCallback, parts: string[]): Promise<v
   const action = parts[1] ?? "";
   if (action === "home") return await showAdminMenu(callback.from.id, callback.message.chat.id);
   if (action === "queue") return await showReviewQueue(callback.from.id, callback.message.chat.id);
+  if (action === "diagnostics") return await showSurfAdDiscoveryDiagnostics(callback.from.id, callback.message.chat.id);
+  if (action === "recover") {
+    const publicId = parts[2] ?? "";
+    if (!/^\d{9}$/.test(publicId)) return;
+    const result = await rpc(linked, "restore_telegram_surf_ad_pending_approval", {
+      p_telegram_user_id: callback.from.id,
+      p_public_campaign_id: publicId,
+    });
+    await sendTelegramMessage(
+      callback.message.chat.id,
+      result.success === true
+        ? `Campaign ${escapeHtml(publicId)} is ${escapeHtml(result.status)}. ` +
+          `${result.balance_sufficient === true ? "It can be reviewed if current settings still permit approval." : "Its Advertising Balance is currently insufficient; no funds were changed."}`
+        : "Surf Ad recovery was not completed.",
+    );
+    await showSurfAdDiscoveryDiagnostics(callback.from.id, callback.message.chat.id);
+    await showReviewQueue(callback.from.id, callback.message.chat.id);
+    return;
+  }
   if (action === "reports") return await showSurfAdReports(callback.from.id, callback.message.chat.id);
   if (action === "rstatus") {
     const reportId = parts[2] ?? "";
