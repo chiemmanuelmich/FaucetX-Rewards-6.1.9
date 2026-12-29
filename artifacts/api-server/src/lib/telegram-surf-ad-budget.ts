@@ -31,5 +31,8 @@ export function surfAdUserError(error: unknown): string {
   if (/wizard expired, stale, or belongs to another user/i.test(detail)) {
     return "This Surf Ad setup has expired or changed. Start a new campaign to continue.";
   }
+  if (/Service authentication or Surf Ad wizard data is invalid/i.test(detail)) {
+    return "Your Surf Ad setup could not be saved because its workflow is out of sync. Start a new campaign or contact support.";
+  }
   return "⚠️ Surf Ad action could not be completed. Please try again or contact support if it continues.";
 }

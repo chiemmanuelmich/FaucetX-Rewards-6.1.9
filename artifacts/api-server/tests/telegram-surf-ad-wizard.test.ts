@@ -44,3 +44,10 @@ test("Surf Ad submission reports insufficient Advertising Balance clearly", () =
     /Insufficient Advertising Balance/,
   );
 });
+
+test("Surf Ad wizard step mismatch is reported clearly", () => {
+  assert.match(
+    surfAdUserError(new Error("Surf Ad save_telegram_surf_ad_wizard failed: Service authentication or Surf Ad wizard data is invalid")),
+    /workflow is out of sync/,
+  );
+});

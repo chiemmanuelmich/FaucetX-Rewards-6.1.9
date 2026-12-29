@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(2);
+SELECT plan(7);
 SET LOCAL ROLE postgres;
 
 SELECT is(
@@ -11,15 +11,18 @@ SELECT is(
 INSERT INTO auth.users (id) VALUES
   ('00000000-0000-0000-0000-000000009981'),
   ('00000000-0000-0000-0000-000000009982'),
-  ('00000000-0000-0000-0000-000000009983');
+  ('00000000-0000-0000-0000-000000009983'),
+  ('00000000-0000-0000-0000-000000009984');
 INSERT INTO public.profiles (id, telegram_id) VALUES
   ('00000000-0000-0000-0000-000000009981', 99881),
   ('00000000-0000-0000-0000-000000009982', 99882),
-  ('00000000-0000-0000-0000-000000009983', 99883);
+  ('00000000-0000-0000-0000-000000009983', 99883),
+  ('00000000-0000-0000-0000-000000009984', 99884);
 INSERT INTO public.advertisers (user_id, wallet_balance, status)
 VALUES
   ('00000000-0000-0000-0000-000000009981', 0.8, 'active'),
-  ('00000000-0000-0000-0000-000000009983', 0.1, 'active');
+  ('00000000-0000-0000-0000-000000009983', 0.1, 'active'),
+  ('00000000-0000-0000-0000-000000009984', 1.0, 'active');
 INSERT INTO public.admin_users (user_id, role)
 VALUES ('00000000-0000-0000-0000-000000009982', 'admin');
 UPDATE public.platform_settings
@@ -28,12 +31,51 @@ SET surf_ad_enabled = true,
     surf_ad_minimum_cpc_usd = 0.02,
     surf_ad_platform_charge_usd = 0.01,
     surf_ad_geography_surcharge_usd = 0.02,
-    surf_ad_minimum_budget_usd = 0.15,
+    surf_ad_minimum_budget_usd = 0.799,
     surf_ad_viewing_time_required = true,
     surf_ad_view_time_presets = ARRAY[1, 5, 10],
     surf_ad_max_view_seconds = 60,
     exchange_rate_fcx_usd = 0.001
 WHERE id = 1;
+
+UPDATE public.platform_settings
+SET surf_ad_minimum_budget_usd = minimum_campaign_budget_usd
+WHERE id = 1
+  AND minimum_campaign_budget_usd = 0.15
+  AND surf_ad_minimum_budget_usd = 0.799;
+SELECT is(
+  (SELECT surf_ad_minimum_budget_usd FROM public.platform_settings WHERE id = 1),
+  0.15::numeric,
+  'forward repair replaces the inherited $0.799 Surf Ad minimum'
+);
+
+UPDATE public.platform_settings
+SET surf_ad_minimum_budget_usd = 0.23
+WHERE id = 1;
+SELECT is(
+  (SELECT surf_ad_minimum_budget_usd FROM public.platform_settings WHERE id = 1),
+  0.23::numeric,
+  'Surf Ad minimum remains independently administrator-configurable'
+);
+UPDATE public.platform_settings
+SET surf_ad_minimum_budget_usd = 0.15
+WHERE id = 1;
+
+SELECT is(
+  (SELECT minimum_campaign_budget_usd FROM public.platform_settings WHERE id = 1),
+  0.15::numeric,
+  'general campaign minimum remains at $0.15'
+);
+SELECT is(
+  (SELECT telegram_channel_min_budget_usd FROM public.platform_settings WHERE id = 1),
+  0.799::numeric,
+  'Channel and Bot Ads minimum remains unchanged'
+);
+SELECT is(
+  (SELECT post_ad_minimum_campaign_budget_usd FROM public.platform_settings WHERE id = 1),
+  0.1::numeric,
+  'Post Ad minimum remains unchanged'
+);
 
 SET LOCAL ROLE service_role;
 SET LOCAL request.jwt.claim.role = 'service_role';
@@ -130,6 +172,39 @@ BEGIN
        <> 'pending_approval' THEN
     RAISE EXCEPTION 'New Surf Ad is not pending approval';
   END IF;
+  IF (SELECT wallet_balance FROM public.advertisers
+      WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.8 THEN
+    RAISE EXCEPTION 'Surf Ad budget was reserved before administrator approval';
+  END IF;
+
+  v_wizard := public.start_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009984', 99884
+  );
+  v_draft := jsonb_build_object(
+    'title', 'Surf $0.799 budget test',
+    'description', '',
+    'destination_url', 'https://example.com/surf',
+    'viewing_mode', 'iframe',
+    'cpc_usd', 0.1,
+    'budget_usd', 0.799,
+    'countries', jsonb_build_array(),
+    'max_completions', 1,
+    'viewing_duration_seconds', 1,
+    'vpn_exclusion_requested', false
+  );
+  v_result := public.save_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009984', 99884,
+    (v_wizard->>'wizard_id')::uuid, 0, 'review', v_draft
+  );
+  v_result := public.submit_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009984', 99884,
+    (v_wizard->>'wizard_id')::uuid
+  );
+  IF v_result->>'status' <> 'pending_approval'
+     OR (SELECT wallet_balance FROM public.advertisers
+         WHERE user_id = '00000000-0000-0000-0000-000000009984') <> 1.0 THEN
+    RAISE EXCEPTION '$0.799 campaign did not submit or reserved funds before approval: %', v_result;
+  END IF;
 
   v_wizard := public.start_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009983', 99883
@@ -193,6 +268,10 @@ BEGIN
   );
   IF v_result->>'status' <> 'active' THEN
     RAISE EXCEPTION 'Surf Ad approval failed: %', v_result;
+  END IF;
+  IF (SELECT wallet_balance FROM public.advertisers
+      WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.65 THEN
+    RAISE EXCEPTION 'Surf Ad budget was not reserved at approval';
   END IF;
   IF (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 1 THEN
     RAISE EXCEPTION 'Initial Surf Ad capacity did not reflect the reserved budget';
