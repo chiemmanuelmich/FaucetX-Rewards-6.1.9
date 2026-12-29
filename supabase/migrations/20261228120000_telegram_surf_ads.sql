@@ -23,7 +23,7 @@ SET surf_ad_minimum_cpc_usd = COALESCE(
       surf_ad_geography_surcharge_usd, telegram_channel_geography_surcharge_usd
     ),
     surf_ad_minimum_budget_usd = COALESCE(
-      surf_ad_minimum_budget_usd, telegram_channel_min_budget_usd
+      surf_ad_minimum_budget_usd, minimum_campaign_budget_usd
     )
 WHERE id = 1;
 
@@ -301,7 +301,7 @@ BEGIN
   IF auth.role() IS DISTINCT FROM 'service_role'
      OR p_step NOT IN (
        'title', 'description', 'destination_url', 'viewing_mode', 'cpc_usd',
-       'budget_usd', 'countries', 'vpn_exclusion', 'completion_limit',
+       'budget_usd', 'geography', 'countries', 'vpn_exclusion', 'completion_limit',
        'viewing_duration', 'end_date', 'review'
      )
      OR jsonb_typeof(p_draft) <> 'object' THEN

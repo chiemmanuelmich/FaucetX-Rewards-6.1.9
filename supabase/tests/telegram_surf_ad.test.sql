@@ -1,23 +1,34 @@
 BEGIN;
-SELECT plan(1);
+SELECT plan(2);
 SET LOCAL ROLE postgres;
+
+SELECT is(
+  (SELECT surf_ad_minimum_budget_usd FROM public.platform_settings WHERE id = 1),
+  (SELECT minimum_campaign_budget_usd FROM public.platform_settings WHERE id = 1),
+  'Surf Ad minimum initializes from the general campaign minimum'
+);
 
 INSERT INTO auth.users (id) VALUES
   ('00000000-0000-0000-0000-000000009981'),
-  ('00000000-0000-0000-0000-000000009982');
+  ('00000000-0000-0000-0000-000000009982'),
+  ('00000000-0000-0000-0000-000000009983');
 INSERT INTO public.profiles (id, telegram_id) VALUES
   ('00000000-0000-0000-0000-000000009981', 99881),
-  ('00000000-0000-0000-0000-000000009982', 99882);
+  ('00000000-0000-0000-0000-000000009982', 99882),
+  ('00000000-0000-0000-0000-000000009983', 99883);
 INSERT INTO public.advertisers (user_id, wallet_balance, status)
-VALUES ('00000000-0000-0000-0000-000000009981', 0.8, 'active');
+VALUES
+  ('00000000-0000-0000-0000-000000009981', 0.8, 'active'),
+  ('00000000-0000-0000-0000-000000009983', 0.1, 'active');
 INSERT INTO public.admin_users (user_id, role)
 VALUES ('00000000-0000-0000-0000-000000009982', 'admin');
 UPDATE public.platform_settings
 SET surf_ad_enabled = true,
-  surf_ad_minimum_cpc_usd = 0.02,
+    minimum_campaign_budget_usd = 0.15,
+    surf_ad_minimum_cpc_usd = 0.02,
     surf_ad_platform_charge_usd = 0.01,
     surf_ad_geography_surcharge_usd = 0.02,
-    surf_ad_minimum_budget_usd = 0.01,
+    surf_ad_minimum_budget_usd = 0.15,
     surf_ad_viewing_time_required = true,
     surf_ad_view_time_presets = ARRAY[1, 5, 10],
     surf_ad_max_view_seconds = 60,
@@ -38,29 +49,74 @@ DECLARE
   v_token_hash text := repeat('a', 64);
   v_reward numeric;
   v_balance numeric;
+  v_version integer;
+  v_step text;
+  v_draft jsonb;
 BEGIN
   v_wizard := public.start_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009981', 99881
   );
+  v_draft := jsonb_build_object(
+    'title', 'Surf lifecycle test',
+    'description', 'Visit the test advertiser website.',
+    'destination_url', 'https://example.com/surf',
+    'viewing_mode', 'iframe',
+    'cpc_usd', 0.1,
+    'budget_usd', 0.149,
+    'countries', jsonb_build_array('US', 'GB'),
+    'max_completions', 4,
+    'viewing_duration_seconds', 1,
+    'vpn_exclusion_requested', false
+  );
+  v_version := 0;
+  FOREACH v_step IN ARRAY ARRAY[
+    'description', 'destination_url', 'viewing_mode', 'cpc_usd',
+    'budget_usd', 'geography', 'countries', 'vpn_exclusion', 'completion_limit',
+    'viewing_duration', 'end_date', 'review'
+  ] LOOP
+    v_result := public.save_telegram_surf_ad_wizard(
+      '00000000-0000-0000-0000-000000009981', 99881,
+      (v_wizard->>'wizard_id')::uuid, v_version, v_step, v_draft
+    );
+    IF v_result->>'success' <> 'true' OR v_result->>'step' <> v_step THEN
+      RAISE EXCEPTION 'Surf Ad wizard could not advance to %: %', v_step, v_result;
+    END IF;
+    v_version := (v_result->>'version')::integer;
+  END LOOP;
+  IF v_result->>'step' <> 'review' THEN
+    RAISE EXCEPTION 'Complete Surf Ad wizard did not reach review';
+  END IF;
+
+  BEGIN
+    PERFORM public.submit_telegram_surf_ad_wizard(
+      '00000000-0000-0000-0000-000000009981', 99881,
+      (v_wizard->>'wizard_id')::uuid
+    );
+    RAISE EXCEPTION 'A $0.149 campaign unexpectedly met the $0.15 minimum';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'A $0.149 campaign unexpectedly met the $0.15 minimum' THEN RAISE; END IF;
+    IF SQLERRM NOT LIKE '%outside configured limits%' THEN RAISE; END IF;
+  END;
+
+  v_draft := jsonb_set(v_draft, '{budget_usd}', '0.150'::jsonb);
   v_result := public.save_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009981', 99881,
-    (v_wizard->>'wizard_id')::uuid, 0, 'review',
-    jsonb_build_object(
-      'title', 'Surf lifecycle test',
-      'description', 'Visit the test advertiser website.',
-      'destination_url', 'https://example.com/surf',
-      'viewing_mode', 'iframe',
-      'cpc_usd', 0.1,
-      'budget_usd', 0.24,
-      'countries', jsonb_build_array('US'),
-      'max_completions', 4,
-      'viewing_duration_seconds', 1,
-      'vpn_exclusion_requested', false
-    )
+    (v_wizard->>'wizard_id')::uuid, v_version, 'budget_usd', v_draft
   );
-  IF v_result->>'success' <> 'true' THEN
-    RAISE EXCEPTION 'Surf Ad wizard draft could not be saved: %', v_result;
-  END IF;
+  v_version := (v_result->>'version')::integer;
+  FOREACH v_step IN ARRAY ARRAY[
+    'geography', 'countries', 'vpn_exclusion', 'completion_limit',
+    'viewing_duration', 'end_date', 'review'
+  ] LOOP
+    v_result := public.save_telegram_surf_ad_wizard(
+      '00000000-0000-0000-0000-000000009981', 99881,
+      (v_wizard->>'wizard_id')::uuid, v_version, v_step, v_draft
+    );
+    IF v_result->>'success' <> 'true' OR v_result->>'step' <> v_step THEN
+      RAISE EXCEPTION 'Surf Ad wizard could not advance to %: %', v_step, v_result;
+    END IF;
+    v_version := (v_result->>'version')::integer;
+  END LOOP;
 
   v_result := public.submit_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009981', 99881,
@@ -73,6 +129,56 @@ BEGIN
   IF (SELECT status FROM public.sponsored_tasks WHERE id = v_task_id)
        <> 'pending_approval' THEN
     RAISE EXCEPTION 'New Surf Ad is not pending approval';
+  END IF;
+
+  v_wizard := public.start_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009983', 99883
+  );
+  v_draft := jsonb_build_object(
+    'title', 'Insufficient balance test',
+    'description', '',
+    'destination_url', 'https://example.com/surf',
+    'viewing_mode', 'iframe',
+    'cpc_usd', 0.1,
+    'budget_usd', 0.15,
+    'countries', jsonb_build_array(),
+    'max_completions', 1,
+    'viewing_duration_seconds', 1,
+    'vpn_exclusion_requested', false
+  );
+  v_result := public.save_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009983', 99883,
+    (v_wizard->>'wizard_id')::uuid, 0, 'review', v_draft
+  );
+  BEGIN
+    PERFORM public.submit_telegram_surf_ad_wizard(
+      '00000000-0000-0000-0000-000000009983', 99883,
+      (v_wizard->>'wizard_id')::uuid
+    );
+    RAISE EXCEPTION 'Insufficient Advertising Balance unexpectedly submitted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'Insufficient Advertising Balance unexpectedly submitted' THEN RAISE; END IF;
+    IF SQLERRM NOT LIKE '%Advertising Balance is insufficient%' THEN RAISE; END IF;
+  END;
+
+  v_wizard := public.start_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009981', 99881
+  );
+  v_draft := jsonb_build_object('countries', jsonb_build_array());
+  v_result := public.save_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009981', 99881,
+    (v_wizard->>'wizard_id')::uuid, 0, 'geography', v_draft
+  );
+  IF v_result->>'success' <> 'true' OR v_result->>'step' <> 'geography' THEN
+    RAISE EXCEPTION 'Worldwide choice did not reach geography: %', v_result;
+  END IF;
+  v_result := public.save_telegram_surf_ad_wizard(
+    '00000000-0000-0000-0000-000000009981', 99881,
+    (v_wizard->>'wizard_id')::uuid, 1, 'vpn_exclusion', v_draft
+  );
+  IF v_result->>'success' <> 'true' OR v_result->>'step' <> 'vpn_exclusion'
+     OR jsonb_array_length(v_result->'draft'->'countries') <> 0 THEN
+    RAISE EXCEPTION 'Worldwide geography choice did not advance correctly: %', v_result;
   END IF;
 
   v_result := public.telegram_surf_ad_next(
@@ -88,7 +194,7 @@ BEGIN
   IF v_result->>'status' <> 'active' THEN
     RAISE EXCEPTION 'Surf Ad approval failed: %', v_result;
   END IF;
-  IF (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 2 THEN
+  IF (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 1 THEN
     RAISE EXCEPTION 'Initial Surf Ad capacity did not reflect the reserved budget';
   END IF;
 
@@ -98,7 +204,7 @@ BEGIN
     format('surf-fund:%s:%s:%s', v_task_id, 99881, 1)
   );
   IF v_result->>'success' <> 'true'
-     OR (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 4 THEN
+    OR (SELECT max_participants FROM public.sponsored_tasks WHERE id = v_task_id) <> 3 THEN
     RAISE EXCEPTION 'Additional Surf Ad funding did not increase completion capacity';
   END IF;
 
@@ -165,7 +271,7 @@ BEGIN
     '00000000-0000-0000-0000-000000009981', 99881, v_task_id,
     'delete', NULL, NULL, NULL
   );
-  IF (v_result->>'refunded_usd')::numeric <> 0.6
+  IF (v_result->>'refunded_usd')::numeric <> 0.51
      OR (SELECT wallet_balance FROM public.advertisers
          WHERE user_id = '00000000-0000-0000-0000-000000009981') <> 0.68 THEN
     RAISE EXCEPTION 'Surf Ad deletion did not refund the unused budget exactly once';

@@ -3,6 +3,17 @@ import { getAdminClient } from "./supabaseAdmin.js";
 import { sendTelegramMessage } from "./telegram-bot.js";
 import { logger } from "./logger.js";
 import { normalizeSurfAdDestination } from "./telegram-surf-ad-url.js";
+import {
+  formatSurfAdBudgetMinimum,
+  parseSurfAdBudget,
+  surfAdUserError,
+} from "./telegram-surf-ad-budget.js";
+import {
+  geographyChoiceStep,
+  nextSurfAdWizardStep as nextStep,
+  previousSurfAdWizardStep as previousStep,
+  SURF_AD_WIZARD_STEPS as WIZARD_STEPS,
+} from "./telegram-surf-ad-wizard-steps.js";
 
 type JsonRecord = Record<string, unknown>;
 type SurfMessage = {
@@ -39,11 +50,6 @@ type SurfTask = {
   token_expires_at: string;
 };
 
-const WIZARD_STEPS = [
-  "title", "description", "destination_url", "viewing_mode", "cpc_usd",
-  "budget_usd", "geography", "countries", "vpn_exclusion",
-  "completion_limit", "viewing_duration", "end_date", "review",
-] as const;
 const NAVIGATION = new Set([
   "🏠 Home", "💰 Balance", "👥 Referral", "💸 Start Earning",
   "📊 Ads", "➕ New Ad", "📁 My Ads", "📊 My Ads", "🔙 Back to Ads",
@@ -187,16 +193,6 @@ async function saveWizard(
   };
 }
 
-function nextStep(step: string): string {
-  const index = WIZARD_STEPS.indexOf(step as (typeof WIZARD_STEPS)[number]);
-  return WIZARD_STEPS[Math.min(index + 1, WIZARD_STEPS.length - 1)] ?? "review";
-}
-
-function previousStep(step: string): string {
-  const index = WIZARD_STEPS.indexOf(step as (typeof WIZARD_STEPS)[number]);
-  return WIZARD_STEPS[Math.max(0, index - 1)] ?? "title";
-}
-
 function stepText(wizard: Wizard, pricing: JsonRecord): string {
   const prompts: Record<string, string> = {
     title: "<b>✏️ Campaign title</b>\n\n<i>Choose a clear name for your Surf Ad campaign.</i>\n\nEnter 3–80 characters.",
@@ -204,7 +200,7 @@ function stepText(wizard: Wizard, pricing: JsonRecord): string {
     destination_url: "<b>🔗 Website URL</b>\n\n<i>Send a public HTTP or HTTPS website URL. Private, local, and reserved network destinations are rejected.</i>",
     viewing_mode: "<b>🪟 Website view mode</b>\n\n<b>Iframe:</b> the site opens in a dedicated FaucetX Mini App viewer.\n<b>New Tab:</b> the site opens in your browser through a tracked redirect.\n\nSome sites prohibit iframe embedding; FaucetX will not switch those campaigns to New Tab.",
     cpc_usd: `<b>💰 Reward per completion (CPC)</b>\n\n<i>Enter CPC in USD. The administrator-configured minimum is $${amount(pricing.surf_ad_minimum_cpc_usd)}.</i>`,
-    budget_usd: `<b>💳 Total campaign budget</b>\n\n<i>Enter a USD budget of at least $${amount(pricing.surf_ad_minimum_budget_usd, 2)}. Funds are reserved from Advertising Balance after approval.</i>`,
+    budget_usd: `<b>💳 Total campaign budget</b>\n\n<i>Enter a USD budget of at least $${formatSurfAdBudgetMinimum(pricing.surf_ad_minimum_budget_usd)}. Funds are reserved from Advertising Balance after approval.</i>`,
     geography: "<b>🌍 Target geography</b>\n\nChoose Worldwide or specify multiple ISO country codes.",
     countries: "<b>🌍 Specific countries</b>\n\nEnter 2-letter country codes separated by commas, for example <code>US,GB,NG</code>.",
     vpn_exclusion: "<b>🛡 VPN/Proxy exclusion</b>\n\nVPN detection is currently unavailable because no private detection provider is configured. This campaign will not claim to exclude VPN/proxy users, and no surcharge is applied.",
@@ -308,7 +304,7 @@ function reviewText(wizard: Wizard, pricing: JsonRecord): string {
     `<b>Viewing duration:</b> ${draft.viewing_duration_seconds ? `${draft.viewing_duration_seconds} seconds` : "No minimum"}\n` +
     `<b>End date:</b> ${draft.ends_at ? escapeHtml(String(draft.ends_at).slice(0, 10)) : "No end date"}\n` +
     `<b>Estimated funded capacity:</b> ${Number.isFinite(limit) ? limit : 0} completions\n` +
-    `<b>Estimated total budget:</b> $${amount(budget, 4)} USD\n\n` +
+    `<b>Estimated total budget:</b> $${amount(budget, 8)} USD\n\n` +
     "<i>Funds are reserved only after administrator approval. Pending campaigns are not shown to earners.</i>";
 }
 
@@ -423,9 +419,9 @@ async function handleWizardText(
     }
     draft.cpc_usd = parsed;
   } else if (wizard.step === "budget_usd") {
-    const parsed = decimal(text, 8);
-    if (parsed === null || parsed < Number(pricing.surf_ad_minimum_budget_usd)) {
-      await sendTelegramMessage(message.chat.id, `Enter a positive budget of at least $${amount(pricing.surf_ad_minimum_budget_usd, 4)} USD.`);
+    const parsed = parseSurfAdBudget(text, pricing.surf_ad_minimum_budget_usd);
+    if (parsed === null) {
+      await sendTelegramMessage(message.chat.id, `Enter a positive budget with up to 8 decimal places, at least $${formatSurfAdBudgetMinimum(pricing.surf_ad_minimum_budget_usd)} USD.`);
       return true;
     }
     draft.budget_usd = parsed;
@@ -557,7 +553,7 @@ export async function handleTelegramSurfAdMessage(message: SurfMessage): Promise
     return await adminPromptText(message, linked);
   } catch (error) {
     logger.error({ err: error }, "Telegram Surf Ad message action failed");
-    await sendTelegramMessage(message.chat.id, "⚠️ Surf Ad action could not be completed. Please try again or contact support if it continues.");
+    await sendTelegramMessage(message.chat.id, surfAdUserError(error));
     return true;
   }
 }
@@ -632,7 +628,7 @@ async function wizardCallback(callback: SurfCallback, parts: string[]): Promise<
     }
     await sendTelegramMessage(
       callback.message.chat.id,
-      `<b>✅ Surf Ad submitted for review</b>\n\n<b>Campaign status:</b> Pending approval\n<b>Budget:</b> $${amount(result.budget_usd, 4)} USD\n\n<i>Your campaign is hidden from earners until an administrator approves it. The Advertising Balance is reserved only after approval.</i>`,
+      `<b>✅ Surf Ad submitted for review</b>\n\n<b>Campaign status:</b> Pending approval\n<b>Budget:</b> $${amount(result.budget_usd, 8)} USD\n\n<i>Your campaign is hidden from earners until an administrator approves it. The Advertising Balance is reserved only after approval.</i>`,
     );
     return;
   }
@@ -651,7 +647,9 @@ async function wizardCallback(callback: SurfCallback, parts: string[]): Promise<
   if (action === "worldwide") {
     draft.countries = [];
     draft.vpn_exclusion_requested = false;
-    const updated = await saveWizard(linked, callback.from.id, wizard, "vpn_exclusion", draft);
+    const updated = await saveWizard(
+      linked, callback.from.id, wizard, geographyChoiceStep("worldwide"), draft,
+    );
     await sendWizard(callback.message.chat.id, updated, linked);
     return;
   }
@@ -662,7 +660,9 @@ async function wizardCallback(callback: SurfCallback, parts: string[]): Promise<
     return;
   }
   if (action === "specific") {
-    const updated = await saveWizard(linked, callback.from.id, wizard, "countries", draft);
+    const updated = await saveWizard(
+      linked, callback.from.id, wizard, geographyChoiceStep("specific"), draft,
+    );
     await sendWizard(callback.message.chat.id, updated, linked);
     return;
   }
@@ -1228,7 +1228,7 @@ export async function handleTelegramSurfAdCallback(callback: SurfCallback): Prom
     }
   } catch (error) {
     logger.error({ err: error }, "Telegram Surf Ad callback failed");
-    await sendTelegramMessage(chat.id, "⚠️ Surf Ad action could not be completed. Please try again.");
+    await sendTelegramMessage(chat.id, surfAdUserError(error));
   }
   return true;
 }
