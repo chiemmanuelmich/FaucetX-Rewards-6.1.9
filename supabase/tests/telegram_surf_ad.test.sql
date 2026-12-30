@@ -77,21 +77,24 @@ SELECT is(
   'Post Ad minimum remains unchanged'
 );
 
-CREATE OR REPLACE FUNCTION public.test_set_invalid_surf_ad_active_state(p_task_id uuid)
+CREATE OR REPLACE FUNCTION public.test_set_invalid_surf_ad_state(p_task_id uuid, p_task_status text)
 RETURNS void
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
+  IF p_task_status NOT IN ('active', 'paused') THEN
+    RAISE EXCEPTION 'Unsupported test task status';
+  END IF;
   ALTER TABLE public.sponsored_tasks DISABLE TRIGGER telegram_surf_ad_task_activation_guard;
-  UPDATE public.sponsored_tasks SET status = 'active', starts_at = NULL WHERE id = p_task_id;
+  UPDATE public.sponsored_tasks SET status = p_task_status, starts_at = NULL WHERE id = p_task_id;
   ALTER TABLE public.sponsored_tasks ENABLE TRIGGER telegram_surf_ad_task_activation_guard;
 END;
 $$;
-REVOKE ALL ON FUNCTION public.test_set_invalid_surf_ad_active_state(uuid)
+REVOKE ALL ON FUNCTION public.test_set_invalid_surf_ad_state(uuid, text)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.test_set_invalid_surf_ad_active_state(uuid) TO service_role;
+GRANT EXECUTE ON FUNCTION public.test_set_invalid_surf_ad_state(uuid, text) TO service_role;
 
 SET LOCAL ROLE service_role;
 SET LOCAL request.jwt.claim.role = 'service_role';
@@ -111,6 +114,8 @@ DECLARE
   v_step text;
   v_draft jsonb;
   v_public_campaign_id text;
+  v_paused_task_id uuid;
+  v_paused_public_id text;
 BEGIN
   v_wizard := public.start_telegram_surf_ad_wizard(
     '00000000-0000-0000-0000-000000009981', 99881
@@ -206,7 +211,7 @@ BEGIN
     RAISE EXCEPTION 'Pending Surf Ad was discoverable before approval';
   END IF;
 
-  PERFORM public.test_set_invalid_surf_ad_active_state(v_task_id);
+  PERFORM public.test_set_invalid_surf_ad_state(v_task_id, 'active');
   v_result := public.get_telegram_surf_ad_discovery_diagnostics(99882, NULL);
   IF v_result::text NOT LIKE '%awaiting_approval%'
      OR v_result::text NOT LIKE '%missing_start_time%'
@@ -280,6 +285,17 @@ BEGIN
      OR (SELECT wallet_balance FROM public.advertisers
          WHERE user_id = '00000000-0000-0000-0000-000000009984') <> 1.0 THEN
     RAISE EXCEPTION '$0.799 campaign did not submit or reserved funds before approval: %', v_result;
+  END IF;
+  v_paused_task_id := (v_result->>'task_id')::uuid;
+  SELECT public_campaign_id INTO v_paused_public_id
+  FROM public.telegram_surf_ad_campaigns WHERE task_id = v_paused_task_id;
+  PERFORM public.test_set_invalid_surf_ad_state(v_paused_task_id, 'paused');
+  v_result := public.restore_telegram_surf_ad_pending_approval(99882, v_paused_public_id);
+  IF v_result->>'success' <> 'true' OR v_result->>'status' <> 'pending_approval'
+     OR (SELECT wallet_balance FROM public.advertisers
+         WHERE user_id = '00000000-0000-0000-0000-000000009984') <> 1.0
+     OR (SELECT count(*) FROM public.telegram_surf_ad_ledger WHERE task_id = v_paused_task_id) <> 0 THEN
+    RAISE EXCEPTION 'Paused Surf Ad recovery changed financial state or failed: %', v_result;
   END IF;
 
   v_wizard := public.start_telegram_surf_ad_wizard(

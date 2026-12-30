@@ -1056,7 +1056,8 @@ async function showSurfAdDiscoveryDiagnostics(telegramId: number, chatId: number
     const entry = record(item);
     const publicId = typeof entry.public_campaign_id === "string" ? entry.public_campaign_id : "";
     const reasons = Array.isArray(entry.reasons) ? entry.reasons.map(String) : [];
-    const recoverable = /^\d{9}$/.test(publicId) && entry.task_status === "active" &&
+    const recoverable = /^\d{9}$/.test(publicId) &&
+      ["active", "paused"].includes(String(entry.task_status)) &&
       entry.campaign_status === "draft" && reasons.includes("missing_pricing_snapshot") &&
       reasons.includes("missing_budget_reservation");
     await sendTelegramMessage(
